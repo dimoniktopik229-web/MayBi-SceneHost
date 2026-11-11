@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.patch -text
+*.profdata binary
+*.flac binary
+*.mp3 binary
+*.mp4 binary

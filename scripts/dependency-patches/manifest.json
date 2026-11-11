@@ -1,0 +1,69 @@
+{
+  "schema": "wpe-native-dependency-patches-v1",
+  "dependencies": [
+    {
+      "dependency": "rstd",
+      "patch": "scripts/dependency-patches/rstd.patch",
+      "sha256": "3500c141c443df3b3defb4b2632aee2ef815171eb60314b8e724e8f534343811",
+      "files": [
+        {
+          "path": "src/core/src/convert.cppm",
+          "before_sha256": "4203ae81179a8d3a960e178c14205add9d83d3753f1b7e57a32ef11de0ab1f92",
+          "after_sha256": "1ab65e592e7156afca6b8efd38c8b13d5b9ea5711d239b1b37fa110c6ebc1a61"
+        },
+        {
+          "path": "src/json/src/parser.cppm",
+          "before_sha256": "723fe942facbafdee72619c1abe50ebd017a890558b3c7d5a07d2009f296c4a3",
+          "after_sha256": "881cef1f780ff8d54a8618723f33435a8f6aacfdfec26b0a7a529c2f3893fba9"
+        },
+        {
+          "path": "src/json/src/reader.cpp",
+          "before_sha256": "16957c35d04d2fbe340a4251feec8815c3155653ff380f83d96f58fbb3b74217",
+          "after_sha256": "23d3efc89bcd7bfd91ccce03a5d23c2f974c0d4d1c49061f5c9377c01438db90"
+        },
+        {
+          "path": "tests/main/json/parser.cpp",
+          "before_sha256": "a5feb35cfd23e1c2841fab97f887ba1c108eb3dd198401f600fbcfd79fc635ff",
+          "after_sha256": "8d960d080a30db5aff2dfd1e0e04fe95ec5cac73753de6a5b52f902250f27a6d"
+        }
+      ]
+    },
+    {
+      "dependency": "vvk",
+      "patch": "scripts/dependency-patches/vvk.patch",
+      "sha256": "46c73dde06d6cb8db68a9ab6aaeb0892acd9f4ef9fb751c515801604f83d00ea",
+      "files": [
+        {
+          "path": "src/dispatch.cppm",
+          "before_sha256": "aa62766074be83306bf8ceeca21bdc432d76a81ec6de5be7d106fa3d97d46c95",
+          "after_sha256": "01059b76d428c7e2edff45ed96c85616776895288cbb8f2a4d7e82ca5439ce60"
+        },
+        {
+          "path": "src/ffi/vma/mod.cppm",
+          "before_sha256": "0740cd5bd33b64bd061346a942e85d7d6675132685031b0a89c35ca5961b5904",
+          "after_sha256": "09823df08e61a530c0becbc7a92d5bb8a3cbc6e75ca8bde584383676d038d77a"
+        },
+        {
+          "path": "src/ffi/vulkan/functions.cppm",
+          "before_sha256": "4581818ff7e9cec6b1e11c34f69c24ed5105cb49f7ceb69c163bea2f7f2bde79",
+          "after_sha256": "b0de19cafa8aa101789527a6e13dec6ff304d076e9ae228f21748753fd6191c4"
+        },
+        {
+          "path": "src/ffi/vulkan/types.cppm",
+          "before_sha256": "9e041e761c5b468a7d235c6fd748b4cc2e3fd0422244a38ab27074b73af114c6",
+          "after_sha256": "4546dd6b7e49e24a937e4d9f47cf3e00e7556f716c6a55f48a415ba96db7442a"
+        },
+        {
+          "path": "src/lib.cpp",
+          "before_sha256": "76a9069a7763724b165b5ebfb5bb9963db3d9f528e6f5c6da4f44534fba7706a",
+          "after_sha256": "a14cb292ab8775f899f5a23df557dacb39e84b5c25e6eb27542fd68a88b37e24"
+        },
+        {
+          "path": "src/objects.cppm",
+          "before_sha256": "0f3f2674d21af792485ea6db9649b42cf5da92c6b0b454bc2b46d2535566bb88",
+          "after_sha256": "811513e3d7e91e359b1fe0e06666908783c3a33e85f647c93a8fb71e68724c11"
+        }
+      ]
+    }
+  ]
+}

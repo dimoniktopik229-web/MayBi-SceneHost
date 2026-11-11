@@ -1,0 +1,147 @@
+[
+  {
+    "name": "ninja",
+    "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+    "sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
+    "path": ".tools\\ninja"
+  },
+  {
+    "name": "vvk",
+    "url": "https://codeload.github.com/litocpp/vvk/zip/f53d60cc70938d0485802750deeb15d18ba033ea",
+    "sha256": "5cf53022f76e3bcf7d6f243fcc46bf73a9ca544322a4e1694688ca4f3e0984e9",
+    "path": ".deps\\vvk",
+    "repository": "https://github.com/litocpp/vvk",
+    "revision": "f53d60cc70938d0485802750deeb15d18ba033ea"
+  },
+  {
+    "name": "rstd",
+    "url": "https://codeload.github.com/litocpp/rstd/zip/456fec5cc2b87acdb56800e298b5712ea69cdd47",
+    "sha256": "7ae141af646fd29a52caa5fd78dd2372163edf8b93520605390a0d4df2ab37d6",
+    "path": ".deps\\rstd",
+    "repository": "https://github.com/litocpp/rstd",
+    "revision": "456fec5cc2b87acdb56800e298b5712ea69cdd47"
+  },
+  {
+    "name": "spirv-reflect",
+    "url": "https://codeload.github.com/hypengw/SPIRV-Reflect/zip/355785128c1b6ba808e3a7d0e344814fe6cff502",
+    "sha256": "5c1e3e81802518e60679247907e6253510ae6d3721ccf2a12aebc4ca29afaa6c",
+    "path": ".deps\\spirv-reflect",
+    "repository": "https://github.com/hypengw/SPIRV-Reflect",
+    "revision": "355785128c1b6ba808e3a7d0e344814fe6cff502"
+  },
+  {
+    "name": "quickjs",
+    "url": "https://codeload.github.com/quickjs-ng/quickjs/zip/3c051980ab7e783dfbfb1c70c014ce5e05ecf24c",
+    "sha256": "51ca3e61f1f01439863c91e693fdc7c295c3f16ad6ab353a337daf09fb7cc3be",
+    "path": ".deps\\quickjs",
+    "repository": "https://github.com/quickjs-ng/quickjs",
+    "revision": "3c051980ab7e783dfbfb1c70c014ce5e05ecf24c"
+  },
+  {
+    "name": "vma",
+    "url": "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/zip/3aa921224c154a0d2c43912bc88e1c42ce1f7607",
+    "sha256": "eee11af6aa851cd64ad1be97ab125aa663516791240606b29ace4f7a9752491a",
+    "path": ".deps\\vma",
+    "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator",
+    "revision": "3aa921224c154a0d2c43912bc88e1c42ce1f7607"
+  },
+  {
+    "name": "lz4",
+    "url": "https://codeload.github.com/lz4/lz4/zip/v1.10.0",
+    "sha256": "3224b4c80f351f194984526ef396f6079bd6332dd9825c72ac0d7a37b3cdc565",
+    "path": ".deps\\lz4",
+    "repository": "https://github.com/lz4/lz4",
+    "revision": "v1.10.0"
+  },
+  {
+    "name": "glslang",
+    "url": "https://codeload.github.com/KhronosGroup/glslang/zip/275822a6261ee689aadb1da5f09a0ec2f058685c",
+    "sha256": "2b63189efad0348d88d410a5e12ec550a612e0b6ceef64624b8f45491269fb9c",
+    "path": ".deps\\glslang",
+    "repository": "https://github.com/KhronosGroup/glslang",
+    "revision": "275822a6261ee689aadb1da5f09a0ec2f058685c"
+  },
+  {
+    "name": "vulkan-headers",
+    "url": "https://codeload.github.com/KhronosGroup/Vulkan-Headers/zip/v1.4.321",
+    "sha256": "cace1d5832fc00287c9b10b27577c41033b2c86434e884eef5c8dcea098d5118",
+    "path": ".deps\\vulkan-headers",
+    "repository": "https://github.com/KhronosGroup/Vulkan-Headers",
+    "revision": "v1.4.321"
+  },
+  {
+    "name": "freetype",
+    "url": "https://codeload.github.com/freetype/freetype/zip/VER-2-14-1",
+    "sha256": "9ca6e4df3e5e2ccc4839ba55501e9168dbad7b32ef3b970cb681fd89479c75a3",
+    "path": ".deps\\freetype",
+    "repository": "https://github.com/freetype/freetype",
+    "revision": "VER-2-14-1"
+  },
+  {
+    "name": "cmake",
+    "url": "https://github.com/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-windows-x86_64.zip",
+    "sha256": "4d52ebab7193a698651639ed80d8d04fd903358843572cf44c7fd234cb7c26ab",
+    "path": ".tools\\cmake"
+  },
+  {
+    "name": "vulkan-loader",
+    "url": "https://codeload.github.com/KhronosGroup/Vulkan-Loader/zip/v1.4.321",
+    "sha256": "73f7e87421bf0eed324ffabd2c1665851835ed9aa053b8881d2e2c735aef4420",
+    "path": ".deps\\vulkan-loader"
+  },
+  {
+    "name": "eigen",
+    "url": "https://gitlab.com/libeigen/eigen/-/archive/bc3b39870ecb690a623a3f49149a358b95c5781d/eigen-bc3b39870ecb690a623a3f49149a358b95c5781d.zip",
+    "sha256": "f0209070eb3a00ad0fe5d1cc4ccdac9c0b41e95ef7062f356fd01b7b2208630c",
+    "path": ".deps\\eigen"
+  },
+  {
+    "name": "pkgconf",
+    "url": "https://github.com/pkgconf/pkgconf/releases/download/pkgconf-3.0.7/pkgconf-x64-3.0.7.msi",
+    "sha256": "7a316dba4a4498ea952b746c82deed41c597657095a0f776b75654191b45ae44",
+    "path": ".tools/pkgconf",
+    "extraction": "read-only MSI database and cabinet extraction; no installation"
+  },
+  {
+    "name": "llvm-mingw-22",
+    "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-x86_64.zip",
+    "sha256": "b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35",
+    "path": ".tools/llvm-mingw-22",
+    "version": "Clang 22.1.8 / UCRT / x86_64-w64-windows-gnu"
+  },
+  {
+    "name": "nlohmann-json",
+    "url": "https://github.com/nlohmann/json/releases/download/v3.12.0/include.zip",
+    "sha256": "b8cb0ef2dd7f57f18933997c9934bb1fa962594f701cd5a8d3c2c80541559372",
+    "path": ".deps\\nlohmann-json",
+    "repository": "https://github.com/nlohmann/json",
+    "revision": "v3.12.0",
+    "license": "MIT"
+  },
+  {
+    "name": "cli11",
+    "url": "https://github.com/CLIUtils/CLI11/releases/download/v2.7.2/CLI11.hpp",
+    "sha256": "ffa9a30da295c5858fb5f91f9f45771bab09471d7010a34c7c68c857a330dd76",
+    "path": ".deps\\cli11",
+    "repository": "https://github.com/CLIUtils/CLI11",
+    "revision": "v2.7.2",
+    "license": "BSD-3-Clause"
+  },
+  {
+    "name": "googletest",
+    "url": "https://github.com/google/googletest/archive/refs/tags/v1.18.0.tar.gz",
+    "sha256": "6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5",
+    "path": ".deps\\googletest",
+    "repository": "https://github.com/google/googletest",
+    "revision": "v1.18.0",
+    "license": "BSD-3-Clause"
+  },
+  {
+    "name": "mimalloc",
+    "url": "https://codeload.github.com/microsoft/mimalloc/zip/d4881d338125e1cb7c47ba4cfb398d6f7c0c8d45",
+    "sha256": "7437cfd11d69162ff5427dc6d06cb811f4c590ab35171b525a3a40f524c5c523",
+    "path": ".deps\\mimalloc",
+    "repository": "https://github.com/microsoft/mimalloc",
+    "revision": "d4881d338125e1cb7c47ba4cfb398d6f7c0c8d45"
+  }
+]

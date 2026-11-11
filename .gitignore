@@ -1,0 +1,6 @@
+/.tools/
+/.deps/
+/build/
+/dist/
+__pycache__/
+*.pyc
