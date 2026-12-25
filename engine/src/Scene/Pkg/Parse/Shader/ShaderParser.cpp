@@ -2868,8 +2868,11 @@ std::string ShaderParser::PreShaderHeader(const std::string& src, const Combos& 
         // glslang does not implement HLSL matrix arithmetic component-wise.
         // Indexing a row gives a vector, so preserve every matrix shape by
         // applying the same intrinsic to each row without matrix operators.
-        for (int rows = 1; rows <= 4; ++rows) {
-            for (int cols = 1; cols <= 4; ++cols) {
+        // Start at 2: glslang turns a floatNx1 or float1xN parameter into a
+        // one-component OpTypeVector, which is invalid SPIR-V. Drivers that
+        // validate modules then reject every shader, even if it never calls this.
+        for (int rows = 2; rows <= 4; ++rows) {
+            for (int cols = 2; cols <= 4; ++cols) {
                 const auto type = "float" + std::to_string(rows) + "x" + std::to_string(cols);
                 pre += "\n" + type + " ww_smoothstep(" + type + " lo, " + type + " hi, " +
                        type + " x) { " + type + " result;\n";

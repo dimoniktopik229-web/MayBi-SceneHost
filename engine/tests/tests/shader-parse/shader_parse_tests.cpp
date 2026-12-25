@@ -89,6 +89,26 @@ void main() {
     EXPECT_GT(nan_clamps, 0u);
 }
 
+// Every engine shader carries the smoothstep prologue, so one bad overload in it breaks all of them.
+TEST(ShaderParser, PrologueDeclaresNoOneComponentVectors) {
+    const auto result = CompileEmptyFunctionFragment(R"(
+uniform float g_Time;
+void main() { gl_FragColor = vec4(smoothstep(0.0, 1.0, g_Time)); }
+)", "prologue-valid-vectors", "0");
+    ASSERT_TRUE(result.ok) << result.error;
+    ASSERT_TRUE(result.shader);
+    unsigned vectors = 0;
+    for (const auto& code : result.shader->codes) {
+        for (std::size_t i = 5; i < code.size(); i += code[i] >> 16) {
+            ASSERT_GT(code[i] >> 16, 0u);
+            if ((code[i] & 0xffffu) != SpvOpTypeVector) continue;
+            ++vectors;
+            EXPECT_GE(code[i + 3], 2u);
+        }
+    }
+    EXPECT_GT(vectors, 0u);
+}
+
 TEST(ShaderParser, GlslClampKeepsItsOwnNanContract) {
     owe::vulkan::ShaderCompUnit unit {
         .stage = owe::ShaderType::FRAGMENT,
