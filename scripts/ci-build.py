@@ -18,6 +18,21 @@ DIST = ROOT / "dist/SceneHost"
 # version-corpus, effect-swap-gpu and offline-vulkan need Workshop files or a GPU.
 TESTS = ["core-tests", "parser-tests", "render-resource-tests", "scene-runtime-tests", "scene-parse-tests",
          "script-runtime-tests", "shader-parse-tests", "media-tests"]
+# These read files of an installed Wallpaper Engine ("assets") or Workshop scenes ("workshop"), which
+# cannot be published. They run where a folder called assets stands in the repository root.
+NEED_WALLPAPER_ENGINE = [
+    "SceneParserScript.DynamicObjectsUseSceneIdentity",
+    "SceneParserScript.ModuleFaultPreservesSourceFieldValueAndPeerBinding",
+    "SceneObjectExpansion.ShapeOwnsIdentityAndBuildsAnnotatedTextureFormatCombos",
+    "ImageColorBlendParsing.LinearDodgeUsesAdditiveAttachmentOwner",
+    "ImageColorBlendParsing.EffectLayerPreservesLinearDodgeAttachmentOwner",
+    "SceneLinkedSources.EffectSelfCompositeStaysInOwningLayer",
+    "SceneLightParsing.RecognizesPrefixedKindsAndFullConeAngles",
+    "SceneShadowParsing.RequiresRendererCapabilityBeforeRegisteringDerivedResources",
+    "SceneCameraParsing.PerspectiveOverridePreservesTheOrthographicReferencePlane",
+    "ImageEffectJson.FailedEffectsAreAbsentFromParsedObjects",
+    "SceneParseSmoke.EnumeratesNonEmpty",
+]
 
 spec = importlib.util.spec_from_file_location("native", ROOT / "scripts/build-native-cmake.py")
 native = importlib.util.module_from_spec(spec)
@@ -73,11 +88,15 @@ def runtime_files() -> list[pathlib.Path]:
 def tests() -> None:
     for file in runtime_files():
         shutil.copy2(file, BUILD / "bin")
+    options = ["--gtest_brief=1"]
+    if not (ROOT / "assets").is_dir():
+        options.append("--gtest_filter=-" + ":".join(NEED_WALLPAPER_ENGINE))
+        print(f"Not run, no Wallpaper Engine files here: {len(NEED_WALLPAPER_ENGINE)} tests", flush=True)
     failed = []
     for name in TESTS:
         print("::group::" + name, flush=True)
         try:
-            code = subprocess.run([str(BUILD / "bin" / (name + ".exe")), "--gtest_brief=1"], cwd=ROOT,
+            code = subprocess.run([str(BUILD / "bin" / (name + ".exe")), *options], cwd=ROOT,
                                   env=environment(), timeout=600).returncode
         except subprocess.TimeoutExpired:
             code = "timeout"
