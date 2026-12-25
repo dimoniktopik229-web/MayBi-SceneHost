@@ -199,6 +199,72 @@ def check_missing_texture(bench: Bench) -> None:
     expect_base_layer(bench.start(scene).play(30))
 
 
+# One broken layer: the others must keep playing.
+
+def check_broken_shader(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "second", (64, 64), "128 64 0", FRAGMENT.replace("vec3(1.0);", "vec3(nonsense);"))
+    expect_base_layer(bench.start(scene).play(60))
+
+
+def check_missing_model(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "second", (64, 64), "128 64 0")
+    (bench.root / "models/second.json").unlink()
+    expect_base_layer(bench.start(scene).play(60))
+
+
+def check_missing_effect(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    layer = add_layer(bench.root, scene, "second", (64, 64), "128 64 0")
+    layer["effects"] = [{"file": "effects/none/effect.json", "id": 5, "visible": True, "passes": []}]
+    expect_base_layer(bench.start(scene).play(60))
+
+
+def check_corrupt_texture(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    data = (bench.root / "materials/white.tex").read_bytes()
+    for name, size in (("header", 40), ("pixels", len(data) - 2)):
+        add_layer(bench.root, scene, name, (64, 64), "128 64 0", texture="cut-" + name)
+        (bench.root / f"materials/cut-{name}.tex").write_bytes(data[:size])
+    expect_base_layer(bench.start(scene).play(60))
+
+
+def check_missing_sound(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    scene["objects"].append({"id": 9, "name": "sound", "sound": ["sounds/none.mp3"], "volume": 1.0,
+                             "playbackmode": "loop", "visible": True, "startsilent": False, "origin": "0 0 0",
+                             "angles": "0 0 0", "scale": "1 1 1"})
+    expect_base_layer(bench.start(scene).play(60))
+
+
+def check_script_that_throws(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        let n = 0;
+        export function update(value) { if (++n == 20) throw new Error('boom'); return 1.0; }"""))
+    expect_base_layer(host.play(60))
+
+
+def check_unsupported_script_call(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        export function init(value) { fetch('https://example.com'); }
+        export function update(value) { return 1.0; }"""))
+    expect_base_layer(host.play(60))
+
+
+def check_nothing_to_draw(bench: Bench) -> None:
+    """MayBi shows the cover when the program ends, so an empty scene must end it."""
+    scene = new_scene(bench.root)
+    (bench.root / "shaders/base.frag").write_text("void main() { nonsense }", encoding="utf-8")
+    host = bench.start(scene)
+    try:
+        host.play(1)
+    except AssertionError as error:
+        assert "ended with code 1" in str(error), str(error)
+    else:
+        raise AssertionError("an empty scene is shown instead of the cover")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=pathlib.Path, default=ROOT / "dist/SceneHost/MayBi.SceneHost.exe")

@@ -174,9 +174,9 @@ int main(int argc, char** argv) {
         owe::OfflineOptions options;
         options.fps_num = fps; options.fps_den = 1;
         options.epoch_ms = epoch_ms;
+        options.live = true;
         owe::OfflineSession session;
         if (!session.init(std::move(config), std::move(info), options)) throw std::runtime_error(session.error());
-        if (logger.errors.load()) throw std::runtime_error("renderer reported initialization errors");
         // MayBi asks for live changes through the environment, so an older host simply ignores it
         // and this host keeps its old behaviour when started by an older MayBi.
         std::shared_ptr<PropertyUpdates> updates;
@@ -190,10 +190,19 @@ int main(int argc, char** argv) {
         const double dt = 1.0 / fps;
         auto deadline = std::chrono::steady_clock::now();
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(dt));
+        bool errors_reported = false;
         for (uint64_t n = 0;; ++n) {
             if (updates) ApplyUpdates(session, *updates, update_number);
             if (!session.step(n, dt)) throw std::runtime_error(session.error());
-            if (logger.errors.load() || !session.sourceScriptErrors().empty()) throw std::runtime_error("renderer or scene script reported errors");
+            if (!errors_reported && (logger.errors.load() || !session.sourceScriptErrors().empty())) {
+                // One bad layer or script must not take the whole wallpaper down. Give up only when
+                // nothing at all is drawn: MayBi then shows the cover instead of an empty screen.
+                if (n == 0 && session.readback().compiled_scene_passes == 0)
+                    throw std::runtime_error("no layer of the scene could be drawn");
+                errors_reported = true;
+                fprintf(stderr, "MayBi live: part of the scene has errors, the rest keeps playing\n");
+                fflush(stderr);
+            }
             {
                 const auto& frame = session.readback();
                 const auto rgba = frame.pixelBytes();
