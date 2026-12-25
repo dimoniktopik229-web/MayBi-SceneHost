@@ -79,16 +79,16 @@ def add_layer(root: pathlib.Path, scene: dict, name: str, size: tuple[int, int],
     return layer
 
 
-def new_scene(root: pathlib.Path, script: str = "") -> dict:
-    """One layer over the whole 256x128 canvas."""
+def new_scene(root: pathlib.Path, script: str = "", height: int = 128) -> dict:
+    """One layer over the whole canvas, 256x128."""
     scene = {
         "camera": {"center": "0 0 0", "eye": "0 0 1", "up": "0 1 0"},
         "general": {"clearcolor": "0.125 0.25 0.5", "clearenabled": True, "cameraparallax": False,
                     "camerashake": False, "bloom": False, "ambientcolor": "1 1 1", "skylightcolor": "1 1 1",
-                    "orthogonalprojection": {"width": 256, "height": 128}},
+                    "orthogonalprojection": {"width": 256, "height": height}},
         "objects": [],
     }
-    add_layer(root, scene, "base", (256, 128), "128 64 0", script=script)
+    add_layer(root, scene, "base", (256, height), f"128 {height // 2} 0", script=script)
     write_white_texture(root / "materials/white.tex")
     write_json(root / "project.json", {"title": root.name, "type": "scene", "file": "scene.json"})
     return scene
@@ -99,18 +99,21 @@ def new_scene(root: pathlib.Path, script: str = "") -> dict:
 class Host:
     """Reads frames the way MayBi does: when nobody reads, the pipe fills up and the program waits."""
 
-    def __init__(self, command: list[str], root: pathlib.Path, wine: bool, *extra: str):
+    def __init__(self, command: list[str], root: pathlib.Path, wine: bool, live: bool, *extra: str):
         def path(value: pathlib.Path) -> str:
             return "Z:" + str(value).replace("/", "\\") if wine else str(value)
         self.process = subprocess.Popen(
             [*command, "--scene", path(root / "scene.json"), "--assets", path(root), "--width", str(WIDTH),
-             "--height", str(HEIGHT), "--fps", str(FPS), *extra],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+             "--height", str(HEIGHT), "--fps", str(FPS), *(["--properties-stdin"] if live else []), *extra],
+            stdin=subprocess.PIPE if live else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            bufsize=0, env={**os.environ, "MAYBI_SCENE_LIVE": "1"} if live else None)
         self.errors: list[str] = []
         threading.Thread(target=self._read_errors, daemon=True).start()
         self.requests: queue.Queue = queue.Queue()
         self.frames: queue.Queue = queue.Queue()
         threading.Thread(target=self._read_frames, daemon=True).start()
+        if live:
+            self.send("{}")
 
     def _read_errors(self) -> None:
         for line in self.process.stderr:
@@ -127,6 +130,16 @@ class Host:
                     return
                 data += part
             self.frames.put(bytes(data))
+
+    def send(self, *lines: str) -> None:
+        self.process.stdin.write("".join(line + "\n" for line in lines).encode())
+
+    def expect_line(self, line: str) -> None:
+        for _ in range(50):
+            if line in self.errors:
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"the program did not say {line!r}")
 
     def frame(self, timeout: float = 10.0) -> bytes:
         """The next frame; MayBi gives up after the same 10 seconds."""
@@ -171,9 +184,9 @@ class Bench:
     wine: bool
     root: pathlib.Path
 
-    def start(self, scene: dict, *extra: str) -> Host:
+    def start(self, scene: dict, *extra: str, live: bool = False) -> Host:
         write_json(self.root / "scene.json", scene)
-        self.host = Host(self.command, self.root, self.wine, *extra)
+        self.host = Host(self.command, self.root, self.wine, live, *extra)
         return self.host
 
     host: Host | None = None
@@ -319,6 +332,50 @@ def check_recursive_script(bench: Bench) -> None:
         const deeper = value => 1 + deeper(value);
         export function update(value) { if (++n == 10) deeper(0); return 1.0; }"""))
     expect_base_layer(host.play(60))
+
+
+# What MayBi sends while a scene plays.
+
+def expect_brightness(host: Host, expected: float, what: str) -> None:
+    # Frames already in the pipe are older than the line just sent.
+    got = base_brightness(host.play(20))
+    assert abs(got - expected) < 0.03, f"{what}: expected {expected:.2f}, got {got:.2f}"
+
+
+def check_mouse_moves(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        export function update(value) {
+            return input.inWindow ? input.cursorWorldPosition.x / 256 : 0.1;
+        }"""), live=True)
+    expect_brightness(host, 0.1, "before the first mouse line")
+    host.expect_line("MayBi live: mouse 1")
+    host.send(*(f"mouse {step / 100} 0.5 1 0" for step in range(76)))
+    expect_brightness(host, 0.75, "pointer at three quarters")
+    host.send("mouse nonsense", "mouse 0.5 0.5 1 0", '{"speed": 2}')
+    expect_brightness(host, 0.5, "pointer in the middle")
+    host.expect_line("MayBi live: applied 1")
+    host.send("mouse 0.5 0.5 0 0")
+    expect_brightness(host, 0.1, "pointer on another display")
+
+
+def check_mouse_on_cut_scene(bench: Bench) -> None:
+    """A square scene on a wide display shows only its middle half."""
+    host = bench.start(new_scene(bench.root, """
+        export function update(value) { return input.cursorWorldPosition.y / 256; }""", height=256), live=True)
+    host.play(5)
+    host.send("mouse 0.5 0 1 0")
+    expect_brightness(host, 0.75, "pointer at the top")
+
+
+def check_mouse_click(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        let shown = 0.25;
+        export function cursorDown(event) { shown = 0.5; }
+        export function cursorUp(event) { if (shown == 0.5) shown = 1.0; }
+        export function update(value) { return shown; }"""), live=True)
+    host.play(5)
+    host.send("mouse 0.5 0.5 1 0", "mouse 0.5 0.5 1 1", "mouse 0.5 0.5 1 0")
+    expect_brightness(host, 1.0, "a click shorter than a frame")
 
 
 def main() -> int:

@@ -187,6 +187,7 @@ struct OfflineSession::Impl {
 
     double       frameTime(uint64_t index) const;
     FrameClock   offlineClock(uint64_t index) const;
+    array<float, 2> pointerInScene(array<float, 2> pointer) const;
     void         syncClock(double now_ms, double utc_offset_ms);
     void         loadScene(const vulkan::DeviceCapabilities&);
     void         installScene(Box<Scene>, Arc<UniformRuntimeInput>);
@@ -246,6 +247,7 @@ struct OfflineSession::Impl {
 
     // 本帧的指针与按键；按键边沿由相邻两帧的按下状态算出。
     array<float, 2> m_pointer { 0.5f, 0.5f };
+    float           m_output_aspect { 0.0f };
     bool            m_cursor_in_window { false };
     uint32_t        m_buttons_down { 0 };
     uint32_t        m_buttons_pressed { 0 };
@@ -314,6 +316,20 @@ bool OfflineSession::Impl::runFrame(const FrameClock& clock, const OfflineFrameI
     return true;
 }
 
+// The live pointer is given in the picture. The picture shows only the middle of the scene when their
+// proportions differ (ASPECTCROP), while scripts and effects count from the scene's edges.
+array<float, 2> OfflineSession::Impl::pointerInScene(array<float, 2> pointer) const {
+    const auto  ortho  = m_scene->Ortho();
+    const float width  = static_cast<float>(ortho[usize()].to_primitive());
+    const float height = static_cast<float>(ortho[usize(1)].to_primitive());
+    if (m_config.fill_mode != FillMode::ASPECTCROP || width <= 0.0f || height <= 0.0f ||
+        m_output_aspect <= 0.0f) return pointer;
+    const float shown  = width / height / m_output_aspect; // below 1: top and bottom are cut off
+    auto&       cut    = pointer[usize(shown < 1.0f ? 1 : 0)];
+    cut = 0.5f + (cut - 0.5f) * std::min(shown, 1.0f / shown);
+    return pointer;
+}
+
 bool OfflineSession::Impl::beginFrame(const FrameClock& clock, const OfflineFrameInput& input) {
     if (m_cpu_frame.borrowed.serial) {
         invalidateFrame(clock.index, "previous borrowed CPU frame was not released");
@@ -328,6 +344,7 @@ bool OfflineSession::Impl::beginFrame(const FrameClock& clock, const OfflineFram
     m_step_status = OfflineStepStatus::NotReady;
     m_step_index = clock.index;
     m_pointer = array<float, 2> { static_cast<float>(input.cursor_x), static_cast<float>(input.cursor_y) };
+    if (m_services.live) m_pointer = pointerInScene(m_pointer);
     m_cursor_in_window = input.cursor_in_window;
     const uint32_t previous = m_buttons_down;
     m_buttons_down = input.mouse_buttons_down;
@@ -752,6 +769,7 @@ bool OfflineSession::Impl::init(SessionConfig config, RenderInitInfo info, Offli
         return false;
     }
     m_options = options;
+    if (info.height != 0) m_output_aspect = static_cast<float>(info.width) / info.height;
     m_raster_every_output_frame = info.collect_sampling_coverage && !info.sampling_coverage_sampled_only;
     m_profile = info.gpu_timing;
     if (const char* serial = std::getenv("WPE_SERIAL_FRAMES")) m_serial_frames = *serial != '\0' && std::string_view(serial) != "0";

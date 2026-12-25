@@ -7,14 +7,14 @@ licenses and matching build inputs must accompany any distributed native build.
 CLI: `maybi-scene-live --scene <scene.pkg> --assets <directory> --width 640 --height 360 --fps 30`.
 Standard output contains only consecutive top-down BGRA32 frames, exactly
 width*height*4 bytes each. The first full frame means initialization succeeded.
-The host must drain stderr separately. Initialization, renderer and script
-errors terminate the process; engine logging is limited to 100 records.
+The host must drain stderr separately. An error in one layer, sound or script is
+logged and the rest keeps playing; the process ends when nothing can be drawn.
+Engine logging is limited to 100 records.
 
 Playback uses ongoing engine simulation at fixed 1/fps steps, paced with a
 monotonic clock, starting at the current system epoch. No video is precomputed.
 Pausing reads at a whole-frame boundary pauses production by pipe backpressure.
-Stop by terminating the companion process. No stdin commands are implemented.
-Audio output and cursor input are not connected yet. Author bool, slider, combo,
+Stop by terminating the companion process. Audio output is not connected. Author bool, slider, combo,
 color and text input values can be supplied at initialization using
 `--properties-stdin`: write a single UTF-8 JSON object and a newline to stdin,
 then close it. The object contains the original author keys and primitive values
@@ -31,8 +31,21 @@ read while loading (texture variants, visibility of a parent of a linked layer)
 and the host has to restart the scene. Without the variable, or with an older
 companion, changing a value restarts the scene. No command, path or script is executed as
 a host action. Shortcut launchers and custom file/texture properties are not
-connected. This does not imply complete Wallpaper Engine scene compatibility;
-renderer or scene script errors still fail playback explicitly.
+connected. This does not imply complete Wallpaper Engine scene compatibility.
+
+### Mouse
+
+With the same variable the companion also prints `MayBi live: mouse 1`. After
+that line the host may send the pointer, at most once per frame and only when
+something changed:
+
+    mouse X Y INSIDE BUTTONS
+
+`X` and `Y` are 0..1 of the picture from its top left corner, `INSIDE` is 1 while
+the pointer is over this display, `BUTTONS` adds up 1 left, 2 right, 4 middle.
+Send one line per button change, so a quick click is not lost. These lines get
+no answer and do not count in `applied N`. Send nothing while playback is paused.
+A host that never sends them gets a still pointer in the middle, as before.
 
 Live property changes also need the engine changes in
 `patches/0001-live-properties.patch` (`git apply -p1` in the source root, after
