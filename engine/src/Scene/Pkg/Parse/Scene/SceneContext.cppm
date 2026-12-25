@@ -308,6 +308,8 @@ struct ExpandedSceneObjects {
     Vec<SceneObjectVar> objects;
     HashSet<i32>        linked_source_ids;
     HashSet<i32>        hidden_link_source_ids;
+    // Visibility properties of ancestors of linked sources: hiding is decided while loading.
+    std::vector<std::string> reload_user_keys;
 };
 
 auto ExpandSceneObjects(ref<wpscene::SceneDocument>, mut_ref<fs::VFS>, const NJson*)

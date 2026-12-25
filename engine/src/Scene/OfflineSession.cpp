@@ -590,6 +590,12 @@ void OfflineSession::Impl::setUserProperty(std::string_view key, NJson value) {
     m_user_properties[property] = prop;
     if (! m_scene) return;
 
+    // Meshes, materials and textures may only change once the previous GPU frame is done.
+    if (const auto error = m_render->finishPendingFrame(); ! error.empty()) {
+        m_failed = true;
+        m_error  = error;
+        return;
+    }
     const SceneUserPropertyMutation mutation = SceneUserPropertyApplier::Apply(*m_scene, property, prop);
     if (mutation.graph_changed) {
         rebuildRenderGraph(
@@ -1064,6 +1070,11 @@ bool OfflineSession::step(uint64_t index, double dt, const OfflineFrameInput& in
 
 void OfflineSession::setUserProperty(std::string_view key, NJson value) {
     m_impl->setUserProperty(key, rstd::move(value));
+}
+
+bool OfflineSession::userPropertyNeedsReload(std::string_view key) const {
+    return m_impl->m_scene &&
+        m_impl->m_scene->UserPropertyNeedsReload(CanonicalSceneUserPropertyKey(key));
 }
 
 const CpuFrameResult& OfflineSession::readback() const { return m_impl->m_cpu_frame; }

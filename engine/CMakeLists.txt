@@ -158,3 +158,5 @@ add_subdirectory(src/Scene)
 add_subdirectory(tools/SceneBake)
 add_subdirectory(tests/offline-vulkan)
 add_subdirectory(tests)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../companion" maybi-live)
+

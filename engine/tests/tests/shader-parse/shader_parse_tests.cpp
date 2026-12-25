@@ -379,6 +379,50 @@ void main() {}
     EXPECT_EQ(out.find("#undef textureGrad"), std::string::npos);
 }
 
+// Lost Landscape's genericparticle.frag picks one mix() argument with
+// #if/#else. glslang rejects a directive inside a function-like macro call
+// ("unexpected '#' mix"), so that call must reach it as `lerp(`.
+TEST(ShaderParser, PreShaderHeaderRenamesMixCallSpanningDirective) {
+    const std::string out = owe::ShaderParser::PreShaderHeader(
+        R"(
+void main() {
+    vec4 plain = mix(vec4(0.0), vec4(1.0), 0.5);
+    gl_FragColor = mix(plain,
+#if SPRITESHEET
+        vec4(1.0, 0.0, 0.0, 1.0),
+#else
+        vec4(0.0, 1.0, 0.0, 1.0),
+#endif
+        0.5);
+}
+)",
+        {},
+        owe::ShaderType::FRAGMENT);
+
+    EXPECT_NE(out.find("gl_FragColor = lerp(plain,"), std::string::npos);
+    EXPECT_NE(out.find("vec4 plain = mix(vec4(0.0), vec4(1.0), 0.5);"), std::string::npos);
+    EXPECT_NE(out.find("#define mix(a,b,t) lerp((a),(b),(t))"), std::string::npos);
+}
+
+TEST(ShaderParser, CompileSceneShaderVariantAcceptsDirectiveInsideMixCall) {
+    for (const char* shadow_mask : { "0", "1" }) {
+        const auto result = CompileEmptyFunctionFragment(R"(
+uniform float g_Time;
+void main() {
+    vec4 base = vec4(g_Time, 0.0, 0.0, 1.0);
+    gl_FragColor = mix(base,
+#if SHADOWMASK
+        vec4(1.0, 0.0, 0.0, 1.0),
+#else
+        vec4(0.0, 1.0, 0.0, 1.0),
+#endif
+        mix(0.25, 0.75, g_Time));
+}
+)", std::string("mix-spanning-directive-") + shadow_mask, shadow_mask);
+        ASSERT_TRUE(result.ok) << "SHADOWMASK=" << shadow_mask << ": " << result.error;
+    }
+}
+
 TEST(ShaderParser, CompileSceneShaderVariantAcceptsBothAtanForms) {
     owe::SceneShaderVariantDesc desc;
     desc.scene_id    = "atan-overloads-test";

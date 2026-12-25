@@ -208,6 +208,29 @@ HashSet<i32> CollectHiddenLinkedSourceIds(ref<wpscene::SceneDocument>  document,
     return result;
 }
 
+std::vector<std::string> CollectAncestorVisibilityKeys(ref<wpscene::SceneDocument> document,
+                                                       const HashSet<i32>& linked_source_ids) {
+    HashMap<i32, const wpscene::SceneObjectMetadata*> objects;
+    for (const auto& record : document->objects)
+        if (record.metadata.has_id) (void)objects.insert(record.metadata.id, &record.metadata);
+
+    std::vector<std::string> keys;
+    linked_source_ids.iter().for_each([&](ref<i32> linked_id) {
+        auto object = objects.get(*linked_id);
+        if (object.is_none()) return;
+        HashSet<u32> seen;
+        auto         parent = (**object)->parent;
+        while (parent != u32() && seen.insert(parent)) {
+            auto above = objects.get(rstd::as_cast<i32>(parent));
+            if (above.is_none()) break;
+            const auto& metadata = ***above;
+            if (! metadata.visible_user.empty()) keys.push_back(metadata.visible_user.name);
+            parent = metadata.parent;
+        }
+    });
+    return keys;
+}
+
 template<typename T>
 void PrepareSceneObject(T& object, const NJson* user_properties,
                         ref<HashSet<i32>> linked_source_ids, bool force_invisible) {
@@ -260,6 +283,7 @@ auto ExpandSceneObjects(ref<wpscene::SceneDocument> document, mut_ref<fs::VFS> v
     auto decoded = wpscene::DecodeSceneObjects(document, vfs);
     auto linked  = CollectLinkedSourceIds(decoded.as_slice());
     auto hidden  = CollectHiddenLinkedSourceIds(document, linked, user_properties);
+    auto reload  = CollectAncestorVisibilityKeys(document, linked);
     auto objects = FilterSceneObjects(rstd::move(decoded),
                                       document,
                                       user_properties,
@@ -268,6 +292,7 @@ auto ExpandSceneObjects(ref<wpscene::SceneDocument> document, mut_ref<fs::VFS> v
         .objects                = rstd::move(objects),
         .linked_source_ids      = rstd::move(linked),
         .hidden_link_source_ids = rstd::move(hidden),
+        .reload_user_keys       = rstd::move(reload),
     };
 }
 

@@ -1,0 +1,10 @@
+# Changes to the imported engine
+
+GPL-2.0 asks for a note on every changed file, with a date. New entries go on top.
+
+| Date | Files | Change |
+| --- | --- | --- |
+| 2026-12-24 (maybi.4) | `engine/src/Scene/Pkg/Parse/Particle/SceneParticleObjectParser.cpp` | Particles are visible: set `g_ParticleNearFadePlane` |
+| 2026-12-23 (maybi.3) | `engine/src/Scene/OfflineSession.cpp`, `.cppm`; `engine/src/Scene/Pkg/Parse/Image/TexImageParser.cpp`, `.cppm`; `engine/src/Scene/Pkg/Parse/Scene/SceneContext.cppm`, `SceneObjectExpansion.cpp`, `SceneParser.cpp`; `engine/src/Scene/Scene/Scene.cppm` | Scene properties change without a restart |
+| 2026-12-17 (maybi.2) | `engine/src/Scene/Pkg/Parse/Shader/ShaderParser.cpp`, `engine/tests/tests/shader-parse/shader_parse_tests.cpp` | `mix()` calls that span `#if` compile |
+| 2026-12 (maybi.1) | `companion/`, `engine/CMakeLists.txt`, `scripts/build-ffmpeg-lgpl21.py` | The live companion program and its build |

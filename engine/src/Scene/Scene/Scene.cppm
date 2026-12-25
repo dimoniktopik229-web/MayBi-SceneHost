@@ -2285,6 +2285,8 @@ struct IImageParser {
     virtual auto ParseMany(slice<String> names) const
         -> Vec<Result<Arc<Image>, ImageParseError>>                                = 0;
     virtual auto ParseHeader(ref<str> name) const -> Result<ImageHeader, ImageParseError> = 0;
+    // True when an already loaded image was chosen by this user property.
+    virtual bool DependsOnUserProperty(std::string_view) const { return false; }
 };
 
 struct SceneDrawItemRecord {
@@ -2886,6 +2888,13 @@ public:
     void SetImageParser(std::unique_ptr<IImageParser> parser) {
         m_image_parser = Some(rstd::move(parser));
     }
+    // User properties that were consumed while loading and cannot be changed on a live scene.
+    void SetReloadUserKeys(std::vector<std::string> keys) { m_reload_user_keys = rstd::move(keys); }
+    bool UserPropertyNeedsReload(std::string_view key) const {
+        for (const auto& name : m_reload_user_keys)
+            if (name == key) return true;
+        return m_image_parser.is_some() && (*m_image_parser)->DependsOnUserProperty(key);
+    }
     auto ParseImage(ref<str> name) const -> Result<Arc<Image>, ImageParseError>;
     auto ParseImages(slice<String> names) const -> Vec<Result<Arc<Image>, ImageParseError>>;
     auto ParseImageHeader(ref<str> name) const -> Result<ImageHeader, ImageParseError>;
@@ -3085,6 +3094,7 @@ private:
     HashMap<String, Vec<std::shared_ptr<SceneParticleOverrideControl>>> m_particle_override_user_index;
     HashMap<String, Vec<std::shared_ptr<SceneSoundControl>>>            m_sound_volume_user_index;
     Option<std::unique_ptr<IImageParser>>                               m_image_parser;
+    std::vector<std::string>                                            m_reload_user_keys;
     Vec<std::unique_ptr<SceneExtensionSlot>>                            m_extensions;
     HashMap<String, Arc<Image>>                                  m_runtime_images;
     HashMap<String, SceneTexture>                                m_textures;

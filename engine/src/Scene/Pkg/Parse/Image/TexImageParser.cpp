@@ -4,6 +4,7 @@ module;
 #include <lz4.h>
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
+#include <mutex>
 #include <Core/OrderedTaskPool.hpp>
 
 module wescene.pkg.parse;
@@ -253,7 +254,8 @@ bool ReadVariantBlock(fs::BinaryReader& file, std::vector<TexVariantPatch>& out)
 // （MergeUserPropertyDescriptor），所以沿用 visible 绑定的宽松比较（1 与 "1" 相等）。
 // 返回命中的 { id, flags }。
 auto SelectVariants(const std::vector<TexVariantCondition>& conditions, const NJson* user_properties,
-                    std::string_view name) -> std::vector<std::pair<std::uint32_t, std::uint32_t>> {
+                    std::string_view name, std::vector<std::string>& used_keys)
+    -> std::vector<std::pair<std::uint32_t, std::uint32_t>> {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> selected;
     std::vector<std::uint32_t>                           taken_groups;
     for (const auto& condition : conditions) {
@@ -285,6 +287,7 @@ auto SelectVariants(const std::vector<TexVariantCondition>& conditions, const NJ
             continue;
         }
         binding.key           = String::make(rstd::cppstd::as_str(key).unwrap());
+        used_keys.push_back(key);
         const NJson* property = user_properties != nullptr ? Find(*user_properties, key) : nullptr;
         if (property == nullptr) continue;
         auto matched = ResolveSceneUserVisibilityBinding(binding, *property);
@@ -384,6 +387,23 @@ auto owe::ProbeVideoDuration(fs::VFS& vfs, ref<str> name) -> Option<f64> {
     return Some(f64(*duration));
 }
 
+struct TexImageParser::UserKeyLog {
+    std::mutex               mutex;
+    std::vector<std::string> keys;
+};
+
+TexImageParser::TexImageParser(fs::VFS* vfs, std::shared_ptr<const NJson> user_properties)
+    : m_vfs(vfs),
+      m_user_properties(rstd::move(user_properties)),
+      m_variant_keys(std::make_shared<UserKeyLog>()) {}
+
+bool TexImageParser::DependsOnUserProperty(std::string_view key) const {
+    std::lock_guard lock(m_variant_keys->mutex);
+    for (const auto& name : m_variant_keys->keys)
+        if (name == key) return true;
+    return false;
+}
+
 auto TexImageParser::Parse(ref<str> name) const -> Result<Arc<Image>, ImageParseError> {
     const auto name_view = rstd::cppstd::as_string_view(name);
     std::string path    = "/assets/materials/" + std::string(name_view) + ".tex";
@@ -407,7 +427,12 @@ auto TexImageParser::Parse(ref<str> name) const -> Result<Arc<Image>, ImageParse
             .message = rstd::format("texture {} has a truncated variant table", name),
         });
     }
-    const auto selected = SelectVariants(conditions, m_user_properties.get(), name_view);
+    std::vector<std::string> used_keys;
+    const auto selected = SelectVariants(conditions, m_user_properties.get(), name_view, used_keys);
+    if (! used_keys.empty()) {
+        std::lock_guard lock(m_variant_keys->mutex);
+        m_variant_keys->keys.insert(m_variant_keys->keys.end(), used_keys.begin(), used_keys.end());
+    }
 
     // image
     std::int32_t _image_count = img.header.count;

@@ -97,6 +97,8 @@ public:
     bool step(uint64_t frame_index, double dt, const OfflineFrameInput& = {});
     // 帧与帧之间改用户属性（与作者在属性面板上改值同一条路径）。
     void setUserProperty(std::string_view key, NJson value);
+    // 这个属性只在加载时读取（贴图变体、链接源的父级显隐）：要重新加载场景才能生效。
+    bool userPropertyNeedsReload(std::string_view key) const;
 
     const CpuFrameResult& readback() const;
     // 用 other 换走本帧像素（other 里原有的缓冲在下一帧 step 时回收给读回复用）。像素写出交给

@@ -104,8 +104,8 @@ auto ProbeVideoDuration(fs::VFS&, ref<str>) -> Option<f64>;
 class TexImageParser final : public IImageParser {
 public:
     // user_properties：当前用户属性（属性名 → 描述对象），按它选贴图变体；为空时只用基础图。
-    TexImageParser(fs::VFS* vfs, std::shared_ptr<const NJson> user_properties = nullptr)
-        : m_vfs(vfs), m_user_properties(rstd::move(user_properties)) {}
+    TexImageParser(fs::VFS* vfs, std::shared_ptr<const NJson> user_properties = nullptr);
+    bool DependsOnUserProperty(std::string_view key) const override;
 
     auto Parse(ref<str> name) const -> Result<Arc<Image>, ImageParseError> override;
     auto ParseMany(slice<String> names) const -> Vec<Result<Arc<Image>, ImageParseError>> override;
@@ -114,5 +114,8 @@ public:
 private:
     fs::VFS*                     m_vfs;
     std::shared_ptr<const NJson> m_user_properties;
+    // Property names that picked a texture variant. Images are parsed on worker threads.
+    struct UserKeyLog;
+    std::shared_ptr<UserKeyLog> m_variant_keys;
 };
 } // namespace owe

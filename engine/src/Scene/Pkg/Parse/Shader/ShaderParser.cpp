@@ -707,6 +707,129 @@ inline String UndefBeforeConflictingMacroDefines(ref<str> src) {
     return out;
 }
 
+// glslang aborts with "'macro expansion' : unexpected '#' mix" when the
+// argument list of a function-like macro call contains a preprocessor
+// directive, e.g. a Workshop genericparticle.frag that picks one mix()
+// argument with #if/#else/#endif. fxc and C preprocessors accept that.
+// The prologue's `mix(a,b,t)` only renames HLSL `lerp`, so a call written as
+// `lerp(` means the same and is not a macro call. Rename exactly those `mix(`
+// calls whose parentheses span a directive; every other `mix` stays as is.
+inline std::string RenameMixCallsSpanningDirectives(const std::string& src) {
+    const std::size_t n = src.size();
+    auto is_id_start    = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    };
+    auto is_id_cont = [&](char c) { return is_id_start(c) || (c >= '0' && c <= '9'); };
+    // Skip a comment or string starting at `i`; returns the index after it,
+    // or `i` when nothing was skipped.
+    auto skip_comment_or_string = [&](std::size_t i) -> std::size_t {
+        if (src[i] == '/' && i + 1 < n && src[i + 1] == '/') {
+            while (i < n && src[i] != '\n') ++i;
+            return i;
+        }
+        if (src[i] == '/' && i + 1 < n && src[i + 1] == '*') {
+            auto end = src.find("*/", i + 2);
+            return end == std::string::npos ? n : end + 2;
+        }
+        if (src[i] == '"') {
+            ++i;
+            while (i < n && src[i] != '"' && src[i] != '\n') ++i;
+            return (i < n && src[i] == '"') ? i + 1 : i;
+        }
+        return i;
+    };
+
+    std::vector<std::size_t> renames;
+    bool line_start   = true;  // only spaces/comments since the last newline
+    bool in_directive = false; // inside a `#...` line (with `\` continuations)
+    char prev_sig     = '\0';  // last significant char outside comments
+    for (std::size_t i = 0; i < n;) {
+        if (std::size_t j = skip_comment_or_string(i); j != i) {
+            if (src[i] == '"') prev_sig = '"';
+            i = j;
+            continue;
+        }
+        char c = src[i];
+        if (c == '\n') {
+            if (! (in_directive && prev_sig == '\\')) in_directive = false;
+            line_start = true;
+            ++i;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r') {
+            ++i;
+            continue;
+        }
+        if (c == '#' && line_start) in_directive = true;
+        line_start = false;
+        if (! is_id_start(c)) {
+            prev_sig = c;
+            ++i;
+            continue;
+        }
+        std::size_t id_end = i + 1;
+        while (id_end < n && is_id_cont(src[id_end])) ++id_end;
+        const bool candidate = ! in_directive && prev_sig != '.' && id_end - i == 3 &&
+                               src.compare(i, 3, "mix") == 0;
+        prev_sig = 'a';
+        if (candidate) {
+            // Find '(' after optional whitespace/comments, then its match.
+            std::size_t k = id_end;
+            while (k < n) {
+                if (std::size_t j = skip_comment_or_string(k); j != k && src[k] != '"') {
+                    k = j;
+                } else if (src[k] == ' ' || src[k] == '\t' || src[k] == '\r' ||
+                           src[k] == '\n') {
+                    ++k;
+                } else {
+                    break;
+                }
+            }
+            if (k < n && src[k] == '(') {
+                int  depth          = 0;
+                bool saw_directive  = false;
+                bool closed         = false;
+                bool k_line_start   = false;
+                for (; k < n;) {
+                    if (std::size_t j = skip_comment_or_string(k); j != k) {
+                        k = j;
+                        continue;
+                    }
+                    char d = src[k];
+                    if (d == '\n') {
+                        k_line_start = true;
+                    } else if (d != ' ' && d != '\t' && d != '\r') {
+                        if (d == '#' && k_line_start) saw_directive = true;
+                        k_line_start = false;
+                        if (d == '(') ++depth;
+                        if (d == ')' && --depth == 0) {
+                            closed = true;
+                            break;
+                        }
+                        // A statement end inside the parentheses means the
+                        // count went wrong (unbalanced #if branches): leave it.
+                        if (d == ';' || d == '{' || d == '}') break;
+                    }
+                    ++k;
+                }
+                if (closed && saw_directive) renames.push_back(i);
+            }
+        }
+        i = id_end;
+    }
+    if (renames.empty()) return src;
+    std::string out;
+    out.reserve(src.size() + renames.size());
+    std::size_t copied = 0;
+    for (std::size_t pos : renames) {
+        out.append(src, copied, pos - copied);
+        out.append("lerp");
+        copied = pos + 3;
+    }
+    out.append(src, copied, std::string::npos);
+    return out;
+}
+
 inline std::string LoadGlslInclude(fs::VFS& vfs, ref<str> input) {
     auto        input_view = rstd::cppstd::as_string_view(input);
     std::string output;
@@ -2676,6 +2799,7 @@ std::string ShaderParser::PreShaderHeader(const std::string& src, const Combos& 
     auto normalized_audio = NormalizePackedAudioSpectrumAccess(undefined.as_str());
     auto normalized_mul   = NormalizeLeadingIntegerMulLiteral(normalized_audio.as_str());
     auto user_src         = rstd::cppstd::to_string(normalized_mul.as_str());
+    user_src              = RenameMixCallsSpanningDirectives(user_src);
 
     // All stages route through glslang's HLSL frontend.
     std::string pre;

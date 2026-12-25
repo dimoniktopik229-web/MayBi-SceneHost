@@ -91,6 +91,7 @@ auto owe::SceneParser::Parse(ref<str> scene_id, ref<wpscene::SceneDocument> docu
 
     const bool retain_context = context.script_scene.is_some();
     auto       scene          = FinalizeScene(context);
+    scene->SetReloadUserKeys(rstd::move(expanded.reload_user_keys));
     if (retain_context) {
         if (context.user_properties != nullptr) {
             context.owned_user_properties = Some(Box<NJson>::make(*context.user_properties));

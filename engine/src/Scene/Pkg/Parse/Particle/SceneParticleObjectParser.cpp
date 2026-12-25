@@ -432,6 +432,10 @@ void BuildParticleObjectNode(ParticleObjectParseServices& services,
         rstd::as_cast<float>(services.ortho_h) / 2.0f,
         1000.0f,
     };
+    // genericparticle.geom fades alpha by dot(clipPos, g_ParticleNearFadePlane)
+    // (smoothstep in the fragment shader). Unset it is zero and every particle
+    // is fully transparent; (0,0,0,1) is clip w, so there is no near fade.
+    shaderInfo.baseConstSvs["g_ParticleNearFadePlane"] = std::array { 0.0f, 0.0f, 0.0f, 1.0f };
 
     u32 maxcount = std::min(particle_obj.maxcount, u32(20000));
 

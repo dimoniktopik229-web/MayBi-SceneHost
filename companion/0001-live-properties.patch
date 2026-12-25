@@ -1,0 +1,236 @@
+diff -ruN a/engine/src/Scene/OfflineSession.cpp b/engine/src/Scene/OfflineSession.cpp
+--- a/engine/src/Scene/OfflineSession.cpp	2026-12-23 07:09:22.518288305 +0000
++++ b/engine/src/Scene/OfflineSession.cpp	2026-12-23 07:09:22.541801858 +0000
+@@ -590,6 +590,12 @@
+     m_user_properties[property] = prop;
+     if (! m_scene) return;
+ 
++    // Meshes, materials and textures may only change once the previous GPU frame is done.
++    if (const auto error = m_render->finishPendingFrame(); ! error.empty()) {
++        m_failed = true;
++        m_error  = error;
++        return;
++    }
+     const SceneUserPropertyMutation mutation = SceneUserPropertyApplier::Apply(*m_scene, property, prop);
+     if (mutation.graph_changed) {
+         rebuildRenderGraph(
+@@ -1066,6 +1072,11 @@
+     m_impl->setUserProperty(key, rstd::move(value));
+ }
+ 
++bool OfflineSession::userPropertyNeedsReload(std::string_view key) const {
++    return m_impl->m_scene &&
++        m_impl->m_scene->UserPropertyNeedsReload(CanonicalSceneUserPropertyKey(key));
++}
++
+ const CpuFrameResult& OfflineSession::readback() const { return m_impl->m_cpu_frame; }
+ 
+ void OfflineSession::exchangePixels(std::vector<uint8_t>& other) { std::swap(m_impl->m_cpu_frame.pixels, other); }
+diff -ruN a/engine/src/Scene/OfflineSession.cppm b/engine/src/Scene/OfflineSession.cppm
+--- a/engine/src/Scene/OfflineSession.cppm	2026-12-23 07:09:22.518374399 +0000
++++ b/engine/src/Scene/OfflineSession.cppm	2026-12-23 07:09:22.541966752 +0000
+@@ -97,6 +97,8 @@
+     bool step(uint64_t frame_index, double dt, const OfflineFrameInput& = {});
+     // 帧与帧之间改用户属性（与作者在属性面板上改值同一条路径）。
+     void setUserProperty(std::string_view key, NJson value);
++    // 这个属性只在加载时读取（贴图变体、链接源的父级显隐）：要重新加载场景才能生效。
++    bool userPropertyNeedsReload(std::string_view key) const;
+ 
+     const CpuFrameResult& readback() const;
+     // 用 other 换走本帧像素（other 里原有的缓冲在下一帧 step 时回收给读回复用）。像素写出交给
+diff -ruN a/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cpp b/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cpp
+--- a/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cpp	2026-12-23 07:09:22.519070062 +0000
++++ b/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cpp	2026-12-23 07:09:22.542945413 +0000
+@@ -4,6 +4,7 @@
+ #include <lz4.h>
+ #define STB_IMAGE_IMPLEMENTATION
+ #include <stb_image.h>
++#include <mutex>
+ #include <Core/OrderedTaskPool.hpp>
+ 
+ module wescene.pkg.parse;
+@@ -253,7 +254,8 @@
+ // （MergeUserPropertyDescriptor），所以沿用 visible 绑定的宽松比较（1 与 "1" 相等）。
+ // 返回命中的 { id, flags }。
+ auto SelectVariants(const std::vector<TexVariantCondition>& conditions, const NJson* user_properties,
+-                    std::string_view name) -> std::vector<std::pair<std::uint32_t, std::uint32_t>> {
++                    std::string_view name, std::vector<std::string>& used_keys)
++    -> std::vector<std::pair<std::uint32_t, std::uint32_t>> {
+     std::vector<std::pair<std::uint32_t, std::uint32_t>> selected;
+     std::vector<std::uint32_t>                           taken_groups;
+     for (const auto& condition : conditions) {
+@@ -285,6 +287,7 @@
+             continue;
+         }
+         binding.key           = String::make(rstd::cppstd::as_str(key).unwrap());
++        used_keys.push_back(key);
+         const NJson* property = user_properties != nullptr ? Find(*user_properties, key) : nullptr;
+         if (property == nullptr) continue;
+         auto matched = ResolveSceneUserVisibilityBinding(binding, *property);
+@@ -384,6 +387,23 @@
+     return Some(f64(*duration));
+ }
+ 
++struct TexImageParser::UserKeyLog {
++    std::mutex               mutex;
++    std::vector<std::string> keys;
++};
++
++TexImageParser::TexImageParser(fs::VFS* vfs, std::shared_ptr<const NJson> user_properties)
++    : m_vfs(vfs),
++      m_user_properties(rstd::move(user_properties)),
++      m_variant_keys(std::make_shared<UserKeyLog>()) {}
++
++bool TexImageParser::DependsOnUserProperty(std::string_view key) const {
++    std::lock_guard lock(m_variant_keys->mutex);
++    for (const auto& name : m_variant_keys->keys)
++        if (name == key) return true;
++    return false;
++}
++
+ auto TexImageParser::Parse(ref<str> name) const -> Result<Arc<Image>, ImageParseError> {
+     const auto name_view = rstd::cppstd::as_string_view(name);
+     std::string path    = "/assets/materials/" + std::string(name_view) + ".tex";
+@@ -407,7 +427,12 @@
+             .message = rstd::format("texture {} has a truncated variant table", name),
+         });
+     }
+-    const auto selected = SelectVariants(conditions, m_user_properties.get(), name_view);
++    std::vector<std::string> used_keys;
++    const auto selected = SelectVariants(conditions, m_user_properties.get(), name_view, used_keys);
++    if (! used_keys.empty()) {
++        std::lock_guard lock(m_variant_keys->mutex);
++        m_variant_keys->keys.insert(m_variant_keys->keys.end(), used_keys.begin(), used_keys.end());
++    }
+ 
+     // image
+     std::int32_t _image_count = img.header.count;
+diff -ruN a/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cppm b/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cppm
+--- a/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cppm	2026-12-23 07:09:22.519125025 +0000
++++ b/engine/src/Scene/Pkg/Parse/Image/TexImageParser.cppm	2026-12-23 07:09:22.543005488 +0000
+@@ -104,8 +104,8 @@
+ class TexImageParser final : public IImageParser {
+ public:
+     // user_properties：当前用户属性（属性名 → 描述对象），按它选贴图变体；为空时只用基础图。
+-    TexImageParser(fs::VFS* vfs, std::shared_ptr<const NJson> user_properties = nullptr)
+-        : m_vfs(vfs), m_user_properties(rstd::move(user_properties)) {}
++    TexImageParser(fs::VFS* vfs, std::shared_ptr<const NJson> user_properties = nullptr);
++    bool DependsOnUserProperty(std::string_view key) const override;
+ 
+     auto Parse(ref<str> name) const -> Result<Arc<Image>, ImageParseError> override;
+     auto ParseMany(slice<String> names) const -> Vec<Result<Arc<Image>, ImageParseError>> override;
+@@ -114,5 +114,8 @@
+ private:
+     fs::VFS*                     m_vfs;
+     std::shared_ptr<const NJson> m_user_properties;
++    // Property names that picked a texture variant. Images are parsed on worker threads.
++    struct UserKeyLog;
++    std::shared_ptr<UserKeyLog> m_variant_keys;
+ };
+ } // namespace owe
+diff -ruN a/engine/src/Scene/Pkg/Parse/Scene/SceneContext.cppm b/engine/src/Scene/Pkg/Parse/Scene/SceneContext.cppm
+--- a/engine/src/Scene/Pkg/Parse/Scene/SceneContext.cppm	2026-12-23 07:09:22.520275740 +0000
++++ b/engine/src/Scene/Pkg/Parse/Scene/SceneContext.cppm	2026-12-23 07:09:22.544225672 +0000
+@@ -308,6 +308,8 @@
+     Vec<SceneObjectVar> objects;
+     HashSet<i32>        linked_source_ids;
+     HashSet<i32>        hidden_link_source_ids;
++    // Visibility properties of ancestors of linked sources: hiding is decided while loading.
++    std::vector<std::string> reload_user_keys;
+ };
+ 
+ auto ExpandSceneObjects(ref<wpscene::SceneDocument>, mut_ref<fs::VFS>, const NJson*)
+diff -ruN a/engine/src/Scene/Pkg/Parse/Scene/SceneObjectExpansion.cpp b/engine/src/Scene/Pkg/Parse/Scene/SceneObjectExpansion.cpp
+--- a/engine/src/Scene/Pkg/Parse/Scene/SceneObjectExpansion.cpp	2026-12-23 07:09:22.520649697 +0000
++++ b/engine/src/Scene/Pkg/Parse/Scene/SceneObjectExpansion.cpp	2026-12-23 07:09:22.544659508 +0000
+@@ -208,6 +208,29 @@
+     return result;
+ }
+ 
++std::vector<std::string> CollectAncestorVisibilityKeys(ref<wpscene::SceneDocument> document,
++                                                       const HashSet<i32>& linked_source_ids) {
++    HashMap<i32, const wpscene::SceneObjectMetadata*> objects;
++    for (const auto& record : document->objects)
++        if (record.metadata.has_id) (void)objects.insert(record.metadata.id, &record.metadata);
++
++    std::vector<std::string> keys;
++    linked_source_ids.iter().for_each([&](ref<i32> linked_id) {
++        auto object = objects.get(*linked_id);
++        if (object.is_none()) return;
++        HashSet<u32> seen;
++        auto         parent = (**object)->parent;
++        while (parent != u32() && seen.insert(parent)) {
++            auto above = objects.get(rstd::as_cast<i32>(parent));
++            if (above.is_none()) break;
++            const auto& metadata = ***above;
++            if (! metadata.visible_user.empty()) keys.push_back(metadata.visible_user.name);
++            parent = metadata.parent;
++        }
++    });
++    return keys;
++}
++
+ template<typename T>
+ void PrepareSceneObject(T& object, const NJson* user_properties,
+                         ref<HashSet<i32>> linked_source_ids, bool force_invisible) {
+@@ -260,6 +283,7 @@
+     auto decoded = wpscene::DecodeSceneObjects(document, vfs);
+     auto linked  = CollectLinkedSourceIds(decoded.as_slice());
+     auto hidden  = CollectHiddenLinkedSourceIds(document, linked, user_properties);
++    auto reload  = CollectAncestorVisibilityKeys(document, linked);
+     auto objects = FilterSceneObjects(rstd::move(decoded),
+                                       document,
+                                       user_properties,
+@@ -268,6 +292,7 @@
+         .objects                = rstd::move(objects),
+         .linked_source_ids      = rstd::move(linked),
+         .hidden_link_source_ids = rstd::move(hidden),
++        .reload_user_keys       = rstd::move(reload),
+     };
+ }
+ 
+diff -ruN a/engine/src/Scene/Pkg/Parse/Scene/SceneParser.cpp b/engine/src/Scene/Pkg/Parse/Scene/SceneParser.cpp
+--- a/engine/src/Scene/Pkg/Parse/Scene/SceneParser.cpp	2026-12-23 07:09:22.520821042 +0000
++++ b/engine/src/Scene/Pkg/Parse/Scene/SceneParser.cpp	2026-12-23 07:09:22.544818460 +0000
+@@ -91,6 +91,7 @@
+ 
+     const bool retain_context = context.script_scene.is_some();
+     auto       scene          = FinalizeScene(context);
++    scene->SetReloadUserKeys(rstd::move(expanded.reload_user_keys));
+     if (retain_context) {
+         if (context.user_properties != nullptr) {
+             context.owned_user_properties = Some(Box<NJson>::make(*context.user_properties));
+diff -ruN a/engine/src/Scene/Scene/Scene.cppm b/engine/src/Scene/Scene/Scene.cppm
+--- a/engine/src/Scene/Scene/Scene.cppm	2026-12-23 07:09:22.526975248 +0000
++++ b/engine/src/Scene/Scene/Scene.cppm	2026-12-23 07:09:22.550303879 +0000
+@@ -2285,6 +2285,8 @@
+     virtual auto ParseMany(slice<String> names) const
+         -> Vec<Result<Arc<Image>, ImageParseError>>                                = 0;
+     virtual auto ParseHeader(ref<str> name) const -> Result<ImageHeader, ImageParseError> = 0;
++    // True when an already loaded image was chosen by this user property.
++    virtual bool DependsOnUserProperty(std::string_view) const { return false; }
+ };
+ 
+ struct SceneDrawItemRecord {
+@@ -2886,6 +2888,13 @@
+     void SetImageParser(std::unique_ptr<IImageParser> parser) {
+         m_image_parser = Some(rstd::move(parser));
+     }
++    // User properties that were consumed while loading and cannot be changed on a live scene.
++    void SetReloadUserKeys(std::vector<std::string> keys) { m_reload_user_keys = rstd::move(keys); }
++    bool UserPropertyNeedsReload(std::string_view key) const {
++        for (const auto& name : m_reload_user_keys)
++            if (name == key) return true;
++        return m_image_parser.is_some() && (*m_image_parser)->DependsOnUserProperty(key);
++    }
+     auto ParseImage(ref<str> name) const -> Result<Arc<Image>, ImageParseError>;
+     auto ParseImages(slice<String> names) const -> Vec<Result<Arc<Image>, ImageParseError>>;
+     auto ParseImageHeader(ref<str> name) const -> Result<ImageHeader, ImageParseError>;
+@@ -3085,6 +3094,7 @@
+     HashMap<String, Vec<std::shared_ptr<SceneParticleOverrideControl>>> m_particle_override_user_index;
+     HashMap<String, Vec<std::shared_ptr<SceneSoundControl>>>            m_sound_volume_user_index;
+     Option<std::unique_ptr<IImageParser>>                               m_image_parser;
++    std::vector<std::string>                                            m_reload_user_keys;
+     Vec<std::unique_ptr<SceneExtensionSlot>>                            m_extensions;
+     HashMap<String, Arc<Image>>                                  m_runtime_images;
+     HashMap<String, SceneTexture>                                m_textures;
