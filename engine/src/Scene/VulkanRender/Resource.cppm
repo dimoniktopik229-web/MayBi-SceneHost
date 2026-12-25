@@ -433,7 +433,16 @@ public:
 
     auto LoadTexture(ref<str> key) const -> Result<Arc<Image>, resource::ResourceError> override {
         auto parsed = m_scene->ParseImage(key);
-        if (parsed.is_ok()) return Ok(rstd::move(parsed).unwrap_unchecked());
+        if (parsed.is_ok()) {
+            auto image = rstd::move(parsed).unwrap_unchecked();
+            // A file cut off in its header parses to an image with no pixels.
+            const bool empty = image->slots.empty() ||
+                std::any_of(image->slots.begin(), image->slots.end(),
+                            [](const auto& slot) { return slot.mipmaps.empty(); });
+            if (! empty) return Ok(rstd::move(image));
+            rstd_error("texture {} holds no picture, its layer stays transparent", key);
+            return Ok(MakeTexturePlaceholder(key, true));
+        }
         auto error = rstd::move(parsed).unwrap_err_unchecked();
         if (error.kind == ImageParseErrorKind::MissingContent) {
             rstd_warn("texture {} not found, using placeholder", key);
