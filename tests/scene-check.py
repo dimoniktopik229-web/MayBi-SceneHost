@@ -1,0 +1,237 @@
+"""Run MayBi.SceneHost.exe on small generated scenes and check the frames it sends.
+
+The scenes are made here from scratch: no Wallpaper Engine assets, no Workshop files.
+The base scene follows the synthetic fixtures of WPE Baker (MIT, see LICENSE-WPE-Baker-MIT.txt).
+On Linux pass --wine; Vulkan then runs on any installed driver, a software one is enough.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import dataclasses
+import json
+import os
+import pathlib
+import queue
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+WIDTH, HEIGHT, FPS = 128, 64, 30
+# Colours of the four quarters of the base layer, as BGR.
+RED, GREEN, BLUE, YELLOW = (0, 0, 255), (0, 255, 0), (255, 0, 0), (0, 255, 255)
+
+VERTEX = """attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+uniform mat4 g_ModelViewProjectionMatrix;
+varying vec2 v_TexCoord;
+void main() {
+    v_TexCoord = a_TexCoord;
+    gl_Position = mul(g_ModelViewProjectionMatrix, vec4(a_Position, 1.0));
+}
+"""
+FRAGMENT = """uniform float g_Time;
+uniform float g_Alpha;
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec2 p = v_TexCoord;
+    vec3 c = p.y < 0.5
+        ? (p.x < 0.5 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0))
+        : (p.x < 0.5 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0));
+    // A moving mark: two frames in a row are never the same.
+    if (abs(p.x - fract(g_Time)) < 0.04 && abs(p.y - 0.5) < 0.1) c = vec3(1.0);
+    gl_FragColor = vec4(c * g_Alpha, 1.0) * texSample2D(g_Texture0, p);
+}
+"""
+
+
+# ---- scenes ---------------------------------------------------------------------------------------
+
+def write_json(path: pathlib.Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+
+
+def write_white_texture(path: pathlib.Path) -> None:
+    header = b"TEXV0005\0TEXI0001\0" + struct.pack("<7I", 0, 2, 1, 1, 1, 1, 0)
+    path.write_bytes(header + b"TEXB0001\0" + struct.pack("<5I", 1, 1, 1, 1, 4) + b"\xff" * 4)
+
+
+def add_layer(root: pathlib.Path, scene: dict, name: str, size: tuple[int, int], origin: str,
+              fragment: str = FRAGMENT, texture: str = "white", script: str = "") -> dict:
+    layer = {"id": len(scene["objects"]) + 1, "name": name, "image": f"models/{name}.json",
+             "origin": origin, "angles": "0 0 0", "scale": "1 1 1", "size": f"{size[0]} {size[1]}",
+             "visible": True, "alpha": {"value": 1.0, "script": script} if script else 1.0}
+    scene["objects"].append(layer)
+    write_json(root / f"models/{name}.json",
+               {"material": f"materials/{name}.json", "width": size[0], "height": size[1], "autosize": False})
+    write_json(root / f"materials/{name}.json", {"passes": [{
+        "shader": name, "textures": [texture], "blending": "normal", "cullmode": "nocull",
+        "depthtest": "disabled", "depthwrite": "disabled"}]})
+    (root / "shaders").mkdir(exist_ok=True)
+    (root / f"shaders/{name}.vert").write_text(VERTEX, encoding="utf-8")
+    (root / f"shaders/{name}.frag").write_text(fragment, encoding="utf-8")
+    return layer
+
+
+def new_scene(root: pathlib.Path, script: str = "") -> dict:
+    """One layer over the whole 256x128 canvas."""
+    scene = {
+        "camera": {"center": "0 0 0", "eye": "0 0 1", "up": "0 1 0"},
+        "general": {"clearcolor": "0.125 0.25 0.5", "clearenabled": True, "cameraparallax": False,
+                    "camerashake": False, "bloom": False, "ambientcolor": "1 1 1", "skylightcolor": "1 1 1",
+                    "orthogonalprojection": {"width": 256, "height": 128}},
+        "objects": [],
+    }
+    add_layer(root, scene, "base", (256, 128), "128 64 0", script=script)
+    write_white_texture(root / "materials/white.tex")
+    write_json(root / "project.json", {"title": root.name, "type": "scene", "file": "scene.json"})
+    return scene
+
+
+# ---- the program ----------------------------------------------------------------------------------
+
+class Host:
+    """Reads frames the way MayBi does: when nobody reads, the pipe fills up and the program waits."""
+
+    def __init__(self, command: list[str], root: pathlib.Path, wine: bool, *extra: str):
+        def path(value: pathlib.Path) -> str:
+            return "Z:" + str(value).replace("/", "\\") if wine else str(value)
+        self.process = subprocess.Popen(
+            [*command, "--scene", path(root / "scene.json"), "--assets", path(root), "--width", str(WIDTH),
+             "--height", str(HEIGHT), "--fps", str(FPS), *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        self.errors: list[str] = []
+        threading.Thread(target=self._read_errors, daemon=True).start()
+        self.requests: queue.Queue = queue.Queue()
+        self.frames: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_frames, daemon=True).start()
+
+    def _read_errors(self) -> None:
+        for line in self.process.stderr:
+            self.errors.append(line.decode("utf-8", "replace").rstrip())
+
+    def _read_frames(self) -> None:
+        size = WIDTH * HEIGHT * 4
+        while self.requests.get():
+            data = bytearray()
+            while len(data) < size:
+                part = self.process.stdout.read(size - len(data))
+                if not part:
+                    self.frames.put(None)
+                    return
+                data += part
+            self.frames.put(bytes(data))
+
+    def frame(self, timeout: float = 10.0) -> bytes:
+        """The next frame; MayBi gives up after the same 10 seconds."""
+        self.requests.put(True)
+        try:
+            data = self.frames.get(timeout=timeout)
+        except queue.Empty:
+            raise AssertionError(f"no frame in {timeout:.0f} s") from None
+        if data is None:
+            raise AssertionError(f"the program ended with code {self.process.wait(10)}")
+        return data
+
+    def play(self, count: int) -> bytes:
+        for _ in range(count):
+            data = self.frame(45.0 if not self.started else 10.0)
+            self.started = True
+        return data
+
+    started = False
+
+    def close(self) -> None:
+        self.process.kill()
+        self.requests.put(False)
+        self.process.wait(10)
+
+
+def pixel(frame: bytes, x: float, y: float) -> tuple[int, int, int]:
+    at = (int(y * HEIGHT) * WIDTH + int(x * WIDTH)) * 4
+    return tuple(frame[at:at + 3])
+
+
+def expect_base_layer(frame: bytes) -> None:
+    got = [pixel(frame, x, y) for y in (0.2, 0.8) for x in (0.1, 0.9)]
+    assert got == [RED, GREEN, BLUE, YELLOW], f"the base layer looks wrong: {got}"
+
+
+# ---- checks ---------------------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Bench:
+    command: list[str]
+    wine: bool
+    root: pathlib.Path
+
+    def start(self, scene: dict, *extra: str) -> Host:
+        write_json(self.root / "scene.json", scene)
+        self.host = Host(self.command, self.root, self.wine, *extra)
+        return self.host
+
+    host: Host | None = None
+
+
+def check_moving_layer(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root))
+    first = host.play(1)
+    last = host.play(29)
+    expect_base_layer(last)
+    assert first != last, "the picture does not move"
+
+
+def check_two_layers(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "second", (64, 64), "128 64 0")
+    expect_base_layer(bench.start(scene).play(30))
+
+
+def check_missing_texture(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "second", (64, 64), "128 64 0", texture="not-there")
+    expect_base_layer(bench.start(scene).play(30))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", type=pathlib.Path, default=ROOT / "dist/SceneHost/MayBi.SceneHost.exe")
+    parser.add_argument("--wine", help="run the program through this wine64")
+    parser.add_argument("checks", nargs="*", help="names without check_, all by default")
+    options = parser.parse_args()
+    command = ([options.wine] if options.wine else []) + [str(options.host.resolve())]
+    os.environ.setdefault("WINEDEBUG", "-all")
+    if options.wine:
+        # The first start creates the Wine profile and is slow.
+        subprocess.run([*command, "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    checks = {name[6:].replace("_", "-"): function for name, function in globals().items()
+              if name.startswith("check_")}
+    failed = []
+    for name in options.checks or checks:
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="scene-") as folder:
+            bench = Bench(command, bool(options.wine), pathlib.Path(folder).resolve())
+            try:
+                checks[name](bench)
+                print(f"ok      {name} ({time.monotonic() - started:.1f} s)", flush=True)
+            except AssertionError as error:
+                failed.append(name)
+                print(f"FAILED  {name}: {error}", flush=True)
+                for line in (bench.host.errors[:12] if bench.host else []):
+                    print("        " + line[:300], flush=True)
+            finally:
+                if bench.host:
+                    bench.host.close()
+    if failed:
+        print("Failed: " + ", ".join(failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

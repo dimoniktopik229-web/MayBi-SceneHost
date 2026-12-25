@@ -47,3 +47,20 @@ jobs:
           retention-days: 14
       - name: Engine tests
         run: python scripts/ci-build.py tests
+
+  # The program itself on a software Vulkan driver: the Windows runner has no GPU.
+  scenes:
+    name: Test scenes
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: SceneHost-win-x64
+          path: dist/SceneHost
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine64 libvulkan1 mesa-vulkan-drivers xvfb
+      - run: xvfb-run -a python3 tests/scene-check.py --wine /usr/lib/wine/wine64
