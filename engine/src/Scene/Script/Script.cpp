@@ -454,7 +454,57 @@ struct AudioBufferSlot {
     JSValue  object { JS_UNDEFINED };
 };
 
+// Live playback only: a script that never returns, eats memory or recurses without end is stopped,
+// and the scene goes on without it. MayBi restarts a scene that sends no frame for 10 seconds.
+constexpr double      kScriptCallSeconds { 2.0 };
+constexpr double      kScriptLoadSeconds { 10.0 };
+constexpr std::size_t kScriptStackBytes { 256 * 1024 }; // the main thread has 1 MiB
+constexpr std::size_t kScriptMemoryBytes { 256 * 1024 * 1024 };
+constexpr std::size_t kScriptMemoryReserve { 32 * 1024 * 1024 };
+
+struct ScriptLimits {
+    JSRuntime*                            rt { nullptr }; // null: no limits
+    double                                seconds_left { 0.0 };
+    std::chrono::steady_clock::time_point last_poll;
+    unsigned                              depth { 0 };
+    bool                                  timed_out { false };
+    std::size_t                           memory { kScriptMemoryBytes };
+
+    // QuickJS asks this every few thousand operations. A computer that slept in the middle of a
+    // call must not cost the script its life, so one step counts for half a second at most.
+    static int Poll(JSRuntime*, void* opaque) {
+        auto& self = *static_cast<ScriptLimits*>(opaque);
+        if (self.depth == 0) return 0;
+        const auto now = std::chrono::steady_clock::now();
+        self.seconds_left -=
+            std::min(0.5, std::chrono::duration<double>(now - self.last_poll).count());
+        self.last_poll = now;
+        if (self.seconds_left > 0.0) return 0;
+        self.timed_out = true;
+        return 1;
+    }
+};
+
+// Around every call from the engine into scripts. Nested calls share the outer one's time.
+class ScriptCall {
+public:
+    ScriptCall(ScriptLimits& limits, double seconds): m_limits(limits) {
+        if (m_limits.depth++ != 0 || m_limits.rt == nullptr) return;
+        m_limits.seconds_left = seconds;
+        m_limits.last_poll    = std::chrono::steady_clock::now();
+        m_limits.timed_out    = false;
+        JS_UpdateStackTop(m_limits.rt);
+    }
+    ~ScriptCall() { --m_limits.depth; }
+    ScriptCall(const ScriptCall&)            = delete;
+    ScriptCall& operator=(const ScriptCall&) = delete;
+
+private:
+    ScriptLimits& m_limits;
+};
+
 struct EngineHostState {
+    ScriptLimits                    limits;
     Services*                       offline { nullptr };
     BridgeAtoms                     atoms;
     FrameInputs                     inputs;
@@ -723,6 +773,13 @@ struct JsRuntime::Impl {
     void LogError(JSContext* c, std::string_view sha, const char* what,
                   FieldScript* isolated_fault, const char* phase) {
         const bool isolated = isolated_fault != nullptr && isolated_fault->m_impl != nullptr;
+        // Reading the error can run the script's own toString() and needs some memory.
+        bool stopped = std::exchange(host.limits.timed_out, false);
+        const ScriptCall call(host.limits, kScriptCallSeconds);
+        if (host.limits.rt) {
+            host.limits.seconds_left = kScriptCallSeconds;
+            JS_SetMemoryLimit(host.limits.rt, 0);
+        }
         JSValue     exc = JS_GetException(c);
         const char* msg = JS_ToCString(c, exc);
         std::string message = msg ? msg : "<no message>";
@@ -736,6 +793,16 @@ struct JsRuntime::Impl {
         }
         JS_FreeValue(c, stack);
         JS_FreeValue(c, exc);
+        if (host.limits.rt) {
+            // With no memory left QuickJS may not even build the error object. What the script holds
+            // cannot be freed, so the other scripts get a reserve on top.
+            if (message.find("out of memory") != std::string::npos || message == "null") {
+                stopped = true;
+                host.limits.memory += kScriptMemoryReserve;
+            }
+            JS_SetMemoryLimit(host.limits.rt, host.limits.memory);
+            if (stopped && isolated) isolated_fault->m_impl->alive = false;
+        }
 
         const std::string summary =
             "script[" + std::string(sha) + "] " + what + ": " + message;
@@ -1283,6 +1350,9 @@ void BindFieldScriptContext(JSContext*, const FieldScript::Impl&, JSValueConst);
 
 void InvokeEventCallback(JSContext* ctx, JSValue ns, const char* name, JSValue ev,
                          JsRuntime::Impl* rt, std::string_view sha) {
+    auto* script = rt->host.active_field_script;
+    if (script != nullptr && ! script->m_impl->alive) return;
+    const ScriptCall call(rt->host.limits, kScriptCallSeconds);
     JSValue fn = JS_GetPropertyStr(ctx, ns, name);
     if (JS_IsFunction(ctx, fn)) {
         if (std::string_view(name).starts_with("cursor")) TraceDependency(ctx, "input", "pointer");
@@ -1321,6 +1391,11 @@ void SweepDeferred(JSContext* ctx, EngineHostState* host) {
         while (! host->deferred[i].dead && TimerDue(host->deferred[i].fire_at, now)) {
             auto* previous = host->active_field_script;
             auto* owner    = host->deferred[i].owner;
+            if (owner != nullptr && ! owner->m_impl->alive) {
+                host->deferred[i].dead = true;
+                break;
+            }
+            const ScriptCall call(host->limits, kScriptCallSeconds);
             if (owner != nullptr && owner->m_impl->alive) {
                 BindFieldScriptContext(ctx, *owner->m_impl, host->default_layer);
                 host->active_field_script = owner;
@@ -4379,6 +4454,14 @@ JsRuntime::JsRuntime(Services* offline): m_impl(std::make_unique<Impl>()) {
     // Capture them now so per-script binding can fall back to the stub
     // when no SceneNode is provided.
     CaptureDefaultBindings(m_impl->ctx);
+    if (offline && offline->live) {
+        auto& limits = m_impl->host.limits;
+        limits.rt    = m_impl->rt;
+        JS_SetInterruptHandler(m_impl->rt, ScriptLimits::Poll, &limits);
+        JS_SetMemoryLimit(m_impl->rt, limits.memory);
+        // Safe here: ScriptCall measures from the call itself, not from the thread's first frame.
+        JS_SetMaxStackSize(m_impl->rt, kScriptStackBytes);
+    }
 }
 
 JsRuntime::~JsRuntime() {
@@ -4478,6 +4561,7 @@ void JsRuntime::SetUserProperty(std::string_view key, const NJson& property) {
         auto* fs = m_impl->scripts[script_index].get();
         auto* I  = fs->m_impl.get();
         if (! I->alive) continue;
+        const ScriptCall call(m_impl->host.limits, kScriptCallSeconds);
         JSValue sp = JS_GetPropertyStr(ctx, I->module_ns, "scriptProperties");
         if (JS_IsObject(sp)) {
             JSValue refresh = JS_GetPropertyStr(ctx, sp, "__refreshHostValues");
@@ -4721,6 +4805,7 @@ void JsRuntime::TickAll(slice<owe::SceneAnimationEventDispatch> animation_events
             auto* I  = fs->m_impl.get();
             if (! I->alive || I->node != dispatch.node || JS_IsUndefined(I->animation_event_fn))
                 continue;
+            const ScriptCall call(m_impl->host.limits, kScriptCallSeconds);
             BindFieldScriptContext(ctx, *I, m_impl->host.default_layer);
             m_impl->host.active_field_script = fs;
             JSValue args[2]                  = { MakeAnimationEvent(ctx, dispatch.event),
@@ -4757,6 +4842,7 @@ void JsRuntime::TickAll(slice<owe::SceneAnimationEventDispatch> animation_events
         auto* I  = fs->m_impl.get();
         if (! I->alive || I->update_faulted) continue;
         if (JS_IsUndefined(I->update_fn)) continue;
+        const ScriptCall call(m_impl->host.limits, kScriptCallSeconds);
         // Swap `thisLayer` to this script's bound node before update. When
         // unbound, restore the original stub captured at bootstrap.
         std::chrono::steady_clock::time_point cost_started;
@@ -4975,6 +5061,7 @@ void RunFieldScriptInit(JSContext* ctx, JsRuntime::Impl* rt, FieldScript* fs) {
         return;
     }
 
+    const ScriptCall call(rt->host.limits, kScriptLoadSeconds);
     BindFieldScriptContext(ctx, *I, rt->host.default_layer);
     if (! JS_IsUndefined(rt->wrapped_scene)) BindThisScene(ctx, rt->wrapped_scene);
     rt->host.active_field_script = fs;
@@ -5033,6 +5120,7 @@ FieldScript* JsRuntime::MakeFieldScript(std::string_view source, std::string_vie
                                         const NJson& initial_value, ScriptBindingContext context) {
     JSContext* ctx = m_impl->ctx;
     if (! ctx) return nullptr;
+    const ScriptCall call(m_impl->host.limits, kScriptLoadSeconds);
     struct LoadingScope {
         EngineHostState& host;
         owe::SceneNode* previous;
