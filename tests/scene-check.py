@@ -294,6 +294,33 @@ def check_local_time(bench: Bench) -> None:
     assert shown in (before, time.localtime().tm_hour), f"the scene shows {shown} h, the computer {before} h"
 
 
+# A script out of control: it is stopped, frames keep coming.
+
+def check_endless_script(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        let n = 0;
+        export function update(value) { if (++n == 10) for (;;) {} return 1.0; }"""))
+    expect_base_layer(host.play(60))
+
+
+def check_hungry_script(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        const all = [];
+        export function update(value) {
+            for (let i = 0; i < 200; i++) all.push(new Array(20000).fill(i));
+            return 1.0;
+        }"""))
+    expect_base_layer(host.play(60))
+
+
+def check_recursive_script(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        let n = 0;
+        const deeper = value => 1 + deeper(value);
+        export function update(value) { if (++n == 10) deeper(0); return 1.0; }"""))
+    expect_base_layer(host.play(60))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=pathlib.Path, default=ROOT / "dist/SceneHost/MayBi.SceneHost.exe")

@@ -359,3 +359,52 @@ TEST(ScriptFaultIsolation, LivePlaybackKeepsRunningAndBoundsItsRecords) {
     EXPECT_LE(offline.source_script_errors.size(), owe::Services::kMaxLiveRecords);
     EXPECT_LE(offline.diagnostics.size(), owe::Services::kMaxLiveRecords);
 }
+
+// Endless loops, endless memory and endless recursion stop one script, never the scene.
+TEST(ScriptFaultIsolation, LiveLimitsStopOneScriptOnly) {
+    owe::Services offline;
+    offline.live = true;
+    JsRuntime runtime(&offline);
+    auto owner = Arc<owe::SceneNode>::make();
+    owner->SetGeneratorIdentity(Some(owe::WallpaperLayerId { .value = rstd::i32(705) }));
+    auto make = [&](const char* source, const char* sha) {
+        auto* script = runtime.MakeFieldScript(source, sha, FieldKind::Scalar, owe::NJson::object(),
+            owe::NJson(0.5), ScriptBindingContext::ForLayer(owner.as_ptr(), "alpha"_str));
+        EXPECT_NE(script, nullptr);
+        return script;
+    };
+    auto* loop = make(
+        "let n = 0; export function update() { if (++n === 2) { try { for (;;) {} } catch (e) {} } return n; }",
+        "test/limit_loop");
+    auto* timer = make(
+        "export function init() { setInterval(() => { for (;;) {} }, 0.001); } export function update() { return 3; }",
+        "test/limit_timer");
+    auto* memory = make(
+        "let a = [], n = 0; export function update() { if (++n === 2) for (;;) a.push(new Array(20000).fill(n)); return n; }",
+        "test/limit_memory");
+    auto* deep = make(
+        "let n = 0; const f = v => 1 + f(v); export function update() { if (++n === 2) f(0); return n; }",
+        "test/limit_recursion");
+    auto* module = make("for (;;) {}", "test/limit_module");
+    auto* peer = make("let n = 0; export function update() { return [++n].concat([1, 2])[0]; }", "test/limit_peer");
+    runtime.SetSceneRoot(owner.as_ptr());
+
+    for (int frame = 1; frame <= 10; ++frame) {
+        FrameInputs inputs {};
+        inputs.runtime = frame / 30.0;
+        runtime.SetFrameInputs(inputs);
+        runtime.TickAll();
+    }
+    // Every stopped script keeps the last value it gave.
+    EXPECT_DOUBLE_EQ(std::get<ScalarValue>(loop->last_value()).v, 1.0);
+    EXPECT_DOUBLE_EQ(std::get<ScalarValue>(memory->last_value()).v, 1.0);
+    EXPECT_DOUBLE_EQ(std::get<ScalarValue>(deep->last_value()).v, 1.0);
+    EXPECT_DOUBLE_EQ(std::get<ScalarValue>(module->last_value()).v, 0.5);
+    EXPECT_DOUBLE_EQ(std::get<ScalarValue>(peer->last_value()).v, 10.0);
+    EXPECT_FALSE(loop->alive());
+    EXPECT_FALSE(timer->alive());
+    EXPECT_FALSE(memory->alive());
+    EXPECT_TRUE(peer->alive());
+    EXPECT_FALSE(offline.failed);
+    EXPECT_EQ(offline.source_script_errors.size(), 5u);
+}
