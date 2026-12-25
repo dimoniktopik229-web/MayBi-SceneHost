@@ -177,6 +177,10 @@ struct Services {
     double epoch_ms { 946684800000.0 }; // 2000-01-01 UTC
     double elapsed { 0.0 };
     bool failed { false };
+    // Live playback: an error in one layer, sound, font or script is recorded and the rest of the
+    // scene keeps playing. A bake must stop instead, its result would be wrong for good.
+    bool live { false };
+    static constexpr std::size_t kMaxLiveRecords = 256; // a live scene runs for days
     bool trace_scene { false };
     uint64_t runtime_ik_chain_solves { 0 };
     std::vector<OfflineDependency> dependencies;
@@ -186,7 +190,8 @@ struct Services {
     std::vector<std::string> diagnostics;
 
     void diagnose(std::string message, bool fatal = false) {
-        failed = failed || fatal;
+        failed = failed || (fatal && ! live);
+        if (live && diagnostics.size() >= kMaxLiveRecords) return;
         if (std::find(diagnostics.begin(), diagnostics.end(), message) == diagnostics.end())
             diagnostics.push_back(std::move(message));
     }

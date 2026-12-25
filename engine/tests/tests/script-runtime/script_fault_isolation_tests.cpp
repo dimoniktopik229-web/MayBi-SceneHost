@@ -324,3 +324,38 @@ TEST(ScriptFaultIsolation, ZeroDelayTimerFaultKeepsOwnerAndPeerTraceable) {
     EXPECT_NE(error.message.find("ZERO_DELAY_TIMER_TOKEN"), std::string::npos);
     EXPECT_NE(error.stack.find("test/zero_delay_timer_fault"), std::string::npos);
 }
+
+// Live playback must outlive every script error; a bake stops on the ones above.
+TEST(ScriptFaultIsolation, LivePlaybackKeepsRunningAndBoundsItsRecords) {
+    owe::Services offline;
+    offline.live = true;
+    JsRuntime runtime(&offline);
+    auto owner = Arc<owe::SceneNode>::make();
+    owner->SetGeneratorIdentity(Some(owe::WallpaperLayerId { .value = rstd::i32(704) }));
+    ASSERT_NE(runtime.MakeFieldScript(
+                  "fetch(); export function update() { return 1; }",
+                  "test/live_unsupported",
+                  FieldKind::Scalar,
+                  owe::NJson::object(),
+                  owe::NJson(0.75),
+                  ScriptBindingContext::ForLayer(owner.as_ptr(), "alpha"_str)),
+              nullptr);
+    auto* noisy = runtime.MakeFieldScript(
+        R"JS(
+            let n = 0;
+            export function applyUserProperties() { throw new Error('change ' + ++n); }
+            export function update() { return n; }
+        )JS",
+        "test/live_noisy",
+        FieldKind::Scalar,
+        owe::NJson::object(),
+        owe::NJson(0),
+        ScriptBindingContext::ForLayer(owner.as_ptr(), "alpha"_str));
+    ASSERT_NE(noisy, nullptr);
+    for (int change = 0; change < 1000; ++change) runtime.SetUserProperty("speed", owe::NJson(change));
+    runtime.TickAll();
+    EXPECT_DOUBLE_EQ(std::get<ScalarValue>(noisy->last_value()).v, 1000.0);
+    EXPECT_FALSE(offline.failed);
+    EXPECT_LE(offline.source_script_errors.size(), owe::Services::kMaxLiveRecords);
+    EXPECT_LE(offline.diagnostics.size(), owe::Services::kMaxLiveRecords);
+}

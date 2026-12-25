@@ -384,7 +384,7 @@ inline Option<String> ResolveImportedTextureName(const RenderSceneSnapshot& rend
     return Some(resolved->name.clone());
 }
 
-inline Arc<Image> MakeMissingTexturePlaceholder(ref<str> key) {
+inline Arc<Image> MakeTexturePlaceholder(ref<str> key, bool transparent) {
     constexpr std::int32_t size = 2;
     auto                   img  = Arc<Image>::make();
     img->key                    = std::string(rstd::cppstd::as_string_view(key));
@@ -412,13 +412,14 @@ inline Arc<Image> MakeMissingTexturePlaceholder(ref<str> key) {
     mipmap.width  = size;
     mipmap.height = size;
     mipmap.size   = isize(static_cast<std::ptrdiff_t>(size * size * 4));
-    // Opaque magenta (#FF00FF), WE-style missing-texture marker.
+    // Magenta (#FF00FF): opaque is the WE-style missing-texture marker, transparent hides a layer
+    // whose texture file is damaged.
     auto* pixels = new uint8_t[static_cast<std::size_t>(size * size * 4)];
     for (std::int32_t i = 0; i < size * size; ++i) {
         pixels[i * 4 + 0] = 0xFF;
         pixels[i * 4 + 1] = 0x00;
         pixels[i * 4 + 2] = 0xFF;
-        pixels[i * 4 + 3] = 0xFF;
+        pixels[i * 4 + 3] = transparent ? 0x00 : 0xFF;
     }
     mipmap.data = ImageDataPtr(pixels, [](uint8_t* data) {
         delete[] data;
@@ -436,12 +437,11 @@ public:
         auto error = rstd::move(parsed).unwrap_err_unchecked();
         if (error.kind == ImageParseErrorKind::MissingContent) {
             rstd_warn("texture {} not found, using placeholder", key);
-            return Ok(MakeMissingTexturePlaceholder(key));
+            return Ok(MakeTexturePlaceholder(key, false));
         }
-        return Err(resource::ResourceError {
-            .kind    = resource::ResourceErrorKind::BackendFailure,
-            .message = rstd::move(error.message),
-        });
+        rstd_error("texture {} is damaged, its layer stays transparent: {}", key,
+                   error.message.as_str());
+        return Ok(MakeTexturePlaceholder(key, true));
     }
 
 private:

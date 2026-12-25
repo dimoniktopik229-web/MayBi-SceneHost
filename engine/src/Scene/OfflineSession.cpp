@@ -461,8 +461,10 @@ bool OfflineSession::Impl::draw(const FrameClock& clock, const FrameProfile& pro
     if (const auto pass = m_render->firstUnpreparedPass()) {
         const std::string message = "Offline frame omitted an unprepared render pass: " + *pass;
         m_services.diagnose(message, true);
-        invalidateFrame(clock.index, message);
-        return false;
+        if (!m_services.live) {
+            invalidateFrame(clock.index, message);
+            return false;
+        }
     }
     if (m_profile)
         m_cpu_frame.cpu_pass_check_ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-check_started).count();
@@ -752,6 +754,7 @@ bool OfflineSession::Impl::init(SessionConfig config, RenderInitInfo info, Offli
     m_capture_target = info.capture_target;
     m_services.epoch_ms = options.epoch_ms;
     m_services.trace_scene = options.trace_scene;
+    m_services.live = options.live;
     std::seed_seq seed { uint32_t(options.seed), uint32_t(options.seed >> 32) };
     m_services.random.seed(seed);
     m_services.seed = options.seed;
@@ -840,7 +843,10 @@ bool OfflineSession::Impl::step(uint64_t index, double dt, const OfflineFrameInp
     m_audio_frame.frame_count = static_cast<uint32_t>(end - start);
     m_audio_frame.samples.resize(static_cast<size_t>(m_audio_frame.frame_count) * 2);
     const bool mixed = m_mixer->mix(m_audio_frame.samples);
-    if (!mixed || m_services.failed) {
+    if (!mixed && m_services.live) {
+        // A sound that cannot be decoded leaves this interval silent.
+        std::fill(m_audio_frame.samples.begin(), m_audio_frame.samples.end(), 0.0f);
+    } else if (!mixed || m_services.failed) {
         m_error = !mixed ? m_mixer->last_error() :
             (m_services.diagnostics.empty() ? "Offline audio source failed" : m_services.diagnostics.back());
         m_failed = true;

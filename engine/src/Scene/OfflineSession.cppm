@@ -52,6 +52,7 @@ struct OfflineOptions {
     uint32_t fps_num { 0 }; // both zero: use step(dt); otherwise exact rational FPS
     uint32_t fps_den { 0 };
     bool trace_scene { false };
+    bool live { false }; // see Services::live
     uint64_t readback_start { 0 };
     uint64_t readback_stride { 1 };
     std::optional<uint64_t> readback_phase;

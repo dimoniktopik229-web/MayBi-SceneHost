@@ -749,6 +749,8 @@ struct JsRuntime::Impl {
                 if (identity.is_some()) owner_id = identity->value.to_primitive();
             }
             if (host.offline != nullptr && owner_id >= 0) {
+                if (! host.offline->live ||
+                    host.offline->source_script_errors.size() < Services::kMaxLiveRecords)
                 host.offline->source_script_errors.push_back(OfflineSourceScriptError {
                     .binding_id     = script->binding_id,
                     .owner_layer_id = owner_id,
