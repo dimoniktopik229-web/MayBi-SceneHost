@@ -187,6 +187,7 @@ struct OfflineSession::Impl {
 
     double       frameTime(uint64_t index) const;
     FrameClock   offlineClock(uint64_t index) const;
+    void         syncClock(double now_ms, double utc_offset_ms);
     void         loadScene(const vulkan::DeviceCapabilities&);
     void         installScene(Box<Scene>, Arc<UniformRuntimeInput>);
     bool         hasScene() const { return m_scene && m_rg.is_some(); }
@@ -272,15 +273,19 @@ double OfflineSession::Impl::frameTime(uint64_t index) const {
         m_options.fps_den / m_options.fps_num) : double(index) * m_dt;
 }
 
+void OfflineSession::Impl::syncClock(double now_ms, double utc_offset_ms) {
+    m_services.utc_offset_ms = utc_offset_ms;
+    const double scene_ms = m_services.epoch_ms + frameTime(m_next_frame) * m_config.speed * 1000.0;
+    if (std::abs(now_ms - scene_ms) > 500.0) m_services.epoch_ms += now_ms - scene_ms;
+}
+
 OfflineSession::Impl::FrameClock OfflineSession::Impl::offlineClock(uint64_t index) const {
     FrameClock clock;
     clock.index        = index;
     clock.scaled_dt    = m_dt * m_config.speed;
     clock.elapsed      = frameTime(index) * m_config.speed;
     clock.next_elapsed = frameTime(index + 1) * m_config.speed;
-    double seconds = std::fmod(m_services.epoch_ms / 1000.0 + clock.elapsed, 86400.0);
-    if (seconds < 0.0) seconds += 86400.0;
-    clock.time_of_day = static_cast<float>(seconds / 86400.0);
+    clock.time_of_day = m_services.timeOfDay(clock.elapsed);
     return clock;
 }
 
@@ -753,6 +758,7 @@ bool OfflineSession::Impl::init(SessionConfig config, RenderInitInfo info, Offli
     m_layers = info.layer_selection;
     m_capture_target = info.capture_target;
     m_services.epoch_ms = options.epoch_ms;
+    m_services.utc_offset_ms = options.utc_offset_ms;
     m_services.trace_scene = options.trace_scene;
     m_services.live = options.live;
     std::seed_seq seed { uint32_t(options.seed), uint32_t(options.seed >> 32) };
@@ -1072,6 +1078,10 @@ bool OfflineSession::init(SessionConfig config, RenderInitInfo info, OfflineOpti
 
 bool OfflineSession::step(uint64_t index, double dt, const OfflineFrameInput& input) {
     return m_impl->step(index, dt, input);
+}
+
+void OfflineSession::syncClock(double now_ms, double utc_offset_ms) {
+    m_impl->syncClock(now_ms, utc_offset_ms);
 }
 
 void OfflineSession::setUserProperty(std::string_view key, NJson value) {

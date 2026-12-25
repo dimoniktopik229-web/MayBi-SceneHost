@@ -4226,6 +4226,8 @@ void InstallOfflineGlobals(JSContext* ctx) {
                       global,
                       "__wwOfflineTraceScene",
                       JS_NewBool(ctx, host && host->offline && host->offline->trace_scene));
+    JS_SetPropertyStr(ctx, global, "__wwLocalTime",
+        JS_NewBool(ctx, host && host->offline && host->offline->utc_offset_ms.has_value()));
     JS_SetPropertyStr(ctx, global, "__wwOfflineNow", JS_NewCFunction(ctx, OfflineNow, "offlineNow", 0));
     JS_SetPropertyStr(ctx, global, "__wwOfflinePerformanceNow",
         JS_NewCFunction(ctx, OfflinePerformanceNow, "offlinePerformanceNow", 0));
@@ -4239,7 +4241,7 @@ void InstallOfflineGlobals(JSContext* ctx) {
     JS_SetPropertyStr(ctx, math, "random", JS_NewCFunction(ctx, OfflineRandom, "random", 0));
     JS_FreeValue(ctx, math);
     JS_FreeValue(ctx, global);
-    // Calendar and local getters use UTC; local-time strings parse as UTC.
+    // Without utc_offset_ms calendar and local getters use UTC; local-time strings parse as UTC.
     // Locale formatting fails explicitly instead of consulting the host OS.
     constexpr const char* source = R"JS(
 (() => {
@@ -4262,16 +4264,25 @@ void InstallOfflineGlobals(JSContext* ctx) {
     const d = new NativeDate(t);
     return NativeDate.UTC(...hostFields.map(get => get.call(d)));
   }
+  // Live playback: only "now" is ours, QuickJS does the rest in the computer's time zone.
+  function LiveDate(...args) {
+    if (!new.target) return new NativeDate(now()).toString();
+    return args.length === 0 ? new NativeDate(now()) : new NativeDate(...args);
+  }
   function OfflineDate(...args) {
     if (!new.target) return new NativeDate(now()).toUTCString();
     if (args.length === 0) return new NativeDate(now());
     if (args.length === 1) return new NativeDate(typeof args[0] === 'string' ? parse(args[0]) : args[0]);
     return new NativeDate(NativeDate.UTC(...args));
   }
-  OfflineDate.prototype = NativeDate.prototype;
-  Object.defineProperty(OfflineDate.prototype, 'constructor', {value: OfflineDate});
-  OfflineDate.now = now;
-  OfflineDate.UTC = NativeDate.UTC;
+  const SceneDate = globalThis.__wwLocalTime ? LiveDate : OfflineDate;
+  SceneDate.prototype = NativeDate.prototype;
+  Object.defineProperty(SceneDate.prototype, 'constructor', {value: SceneDate});
+  SceneDate.now = now;
+  SceneDate.UTC = NativeDate.UTC;
+  globalThis.Date = SceneDate;
+  if (SceneDate === LiveDate) LiveDate.parse = NativeDate.parse;
+  else {
   OfflineDate.parse = v => parse(String(v));
   for (const name of ['FullYear','Month','Date','Day','Hours','Minutes','Seconds','Milliseconds']) {
     NativeDate.prototype['get' + name] = NativeDate.prototype['getUTC' + name];
@@ -4288,7 +4299,7 @@ void InstallOfflineGlobals(JSContext* ctx) {
   NativeDate.prototype.toTimeString = NativeDate.prototype.toUTCString;
   for (const name of ['toLocaleString','toLocaleDateString','toLocaleTimeString'])
     NativeDate.prototype[name] = () => unsupported('Date.' + name);
-  globalThis.Date = OfflineDate;
+  }
   globalThis.performance = { now: globalThis.__wwOfflinePerformanceNow, timeOrigin: now() };
   // 官方 IEngine 成员（docs.wallpaperengine.io scene/scenescript/reference/class/IEngine）缺实现才算不支持；
   // 官方也没有的键（如 engine.on）按官方读成 undefined，由脚本自己的异常走 source_script_errors。
@@ -4325,9 +4336,7 @@ JsRuntime::JsRuntime(Services* offline): m_impl(std::make_unique<Impl>()) {
     const char* script_costs = std::getenv("WPE_PROFILE_SCRIPT_COSTS");
     m_impl->script_costs.enabled = script_costs && std::string_view(script_costs) == "1";
     if (m_impl->host.offline) {
-        double seconds = std::fmod(m_impl->host.offline->epoch_ms / 1000.0, 86400.0);
-        if (seconds < 0.0) seconds += 86400.0;
-        m_impl->host.inputs.time_of_day = static_cast<float>(seconds / 86400.0);
+        m_impl->host.inputs.time_of_day = m_impl->host.offline->timeOfDay(0.0);
     }
     m_impl->rt  = JS_NewRuntime2(&kScriptAllocator, nullptr);
     m_impl->ctx = JS_NewContext(m_impl->rt);

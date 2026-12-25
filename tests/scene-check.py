@@ -265,6 +265,35 @@ def check_nothing_to_draw(bench: Bench) -> None:
         raise AssertionError("an empty scene is shown instead of the cover")
 
 
+def base_brightness(frame: bytes) -> float:
+    """What the script of the base layer returned, 0..1."""
+    return pixel(frame, 0.1, 0.2)[2] / 255
+
+
+def check_clock_after_pause(bench: Bench) -> None:
+    """MayBi pauses a wallpaper by not reading. The scene must not stay behind afterwards."""
+    host = bench.start(new_scene(bench.root, """
+        export function update(value) { return (Date.now() % 20000) / 20000; }"""))
+    for label, pause in (("at the start", 0), ("after a pause", 6)):
+        host.play(30)
+        time.sleep(pause)
+        late = (time.time() - base_brightness(host.play(30)) * 20) % 20
+        late = min(late, 20 - late)
+        assert late < 1.2, f"the scene clock is {late:.1f} s off {label}"
+
+
+def check_local_time(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        export function update(value) {
+            const now = new Date(), hours = now.getHours() + now.getMinutes() / 60;
+            const same = Math.abs(engine.timeOfDay * 24 - hours) < 0.1 && now.toLocaleTimeString().length > 0;
+            return same ? (now.getHours() + 1) / 25 : 0;
+        }"""))
+    before = time.localtime().tm_hour
+    shown = round(base_brightness(host.play(30)) * 25) - 1
+    assert shown in (before, time.localtime().tm_hour), f"the scene shows {shown} h, the computer {before} h"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=pathlib.Path, default=ROOT / "dist/SceneHost/MayBi.SceneHost.exe")
@@ -274,6 +303,9 @@ def main() -> int:
     command = ([options.wine] if options.wine else []) + [str(options.host.resolve())]
     os.environ.setdefault("WINEDEBUG", "-all")
     if options.wine:
+        # Not UTC, so that a scene showing UTC as local time is caught.
+        os.environ["TZ"] = "Asia/Dushanbe"
+        time.tzset()
         # The first start creates the Wine profile and is slow.
         subprocess.run([*command, "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
     checks = {name[6:].replace("_", "-"): function for name, function in globals().items()

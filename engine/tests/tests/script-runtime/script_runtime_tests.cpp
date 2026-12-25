@@ -105,6 +105,36 @@ struct SoundControlProbe final : owe::SceneSoundControl {
 
 } // namespace
 
+TEST(OfflineClock, LiveDatesFollowTheComputersTimeZone) {
+    owe::Services clock;
+    clock.epoch_ms      = 1.8e12 + 250.0;
+    clock.utc_offset_ms = 5.0 * 3600000.0;
+    // 2027-01-15 08:00:00 UTC, 13:00 five hours east.
+    EXPECT_NEAR(clock.timeOfDay(0.0), 13.0 / 24.0, 1e-4);
+    EXPECT_NEAR(clock.timeOfDay(12.0 * 3600.0), 1.0 / 24.0, 1e-4);
+    JsRuntime rt(&clock);
+    auto* probe = MakeProbe(rt, "test/live_date", R"JS(
+        export function update() {
+            const now = new Date();
+            // The zone is this computer's: compare the parts with the offset, not with fixed numbers.
+            const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+            if (now.getHours() !== local.getUTCHours() || now.getDate() !== local.getUTCDate())
+                throw new Error('local parts');
+            if (new Date(2027, 0, 2, 3).getHours() !== 3) throw new Error('local constructor');
+            if (typeof now.toLocaleTimeString() !== 'string' || !(now instanceof Date))
+                throw new Error('locale');
+            return Date.now();
+        }
+    )JS");
+    ASSERT_NE(probe, nullptr);
+    rt.TickAll();
+    EXPECT_DOUBLE_EQ(LastScalar(probe), 1.8e12 + 250.0);
+    clock.epoch_ms += 60000.0; // what syncClock does after a pause
+    rt.TickAll();
+    EXPECT_DOUBLE_EQ(LastScalar(probe), 1.8e12 + 60250.0);
+    EXPECT_FALSE(clock.failed);
+}
+
 TEST(OfflineClock, DateNowMatchesDateTimeClipAtFractionalFrameTimes) {
     owe::Services clock;
     JsRuntime     rt(&clock);

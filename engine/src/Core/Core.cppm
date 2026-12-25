@@ -176,6 +176,9 @@ struct Services {
     std::unordered_map<std::int32_t, effolkronium::random_local> object_random;
     double epoch_ms { 946684800000.0 }; // 2000-01-01 UTC
     double elapsed { 0.0 };
+    // Set for live playback: scripts and time of day follow the computer's time zone. Without it
+    // every clock is UTC, so a bake gives the same result on any computer.
+    std::optional<double> utc_offset_ms;
     bool failed { false };
     // Live playback: an error in one layer, sound, font or script is recorded and the rest of the
     // scene keeps playing. A bake must stop instead, its result would be wrong for good.
@@ -189,6 +192,11 @@ struct Services {
     std::vector<OfflineSourceScriptError> source_script_errors;
     std::vector<std::string> diagnostics;
 
+    // 0..1, midnight is 0.
+    float timeOfDay(double at_elapsed) const {
+        const double day = std::fmod((epoch_ms + utc_offset_ms.value_or(0.0)) / 1000.0 + at_elapsed, 86400.0);
+        return static_cast<float>((day < 0.0 ? day + 86400.0 : day) / 86400.0);
+    }
     void diagnose(std::string message, bool fatal = false) {
         failed = failed || (fatal && ! live);
         if (live && diagnostics.size() >= kMaxLiveRecords) return;
