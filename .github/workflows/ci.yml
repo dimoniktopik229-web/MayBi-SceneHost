@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: Build and engine tests
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Tools, library sources, built libraries and FFmpeg: about 10 minutes when nothing is cached.
+      - uses: actions/cache@v5
+        with:
+          path: |
+            .tools
+            .deps
+            build/third-party
+          key: libraries-${{ runner.os }}-${{ hashFiles('scripts/*.py', 'scripts/*.json', 'scripts/*.patch', 'engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/third_party/**') }}
+
+      - name: Fetch pinned tools and sources
+        run: python scripts/ci-prepare.py
+      - name: Build libraries and FFmpeg
+        run: python scripts/ci-build.py libraries
+      - name: Build the engine
+        run: python scripts/ci-build.py engine package
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: SceneHost-win-x64
+          path: dist/SceneHost
+          if-no-files-found: error
+          retention-days: 14
+      - name: Engine tests
+        run: python scripts/ci-build.py tests

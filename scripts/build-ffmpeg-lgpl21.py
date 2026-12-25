@@ -16,13 +16,15 @@ DEST = ROOT / ".deps/ffmpeg-lgpl21"
 PREFIX = DEST / "prefix"
 TOOLS = ROOT / ".tools"
 LLVM = TOOLS / "llvm-mingw-22/bin"
-BASH = (TOOLS / "portable-git/bin/bash.exe")
+# A project-local PortableGit, or the installed Git for Windows.
+GIT = TOOLS / "portable-git" if (TOOLS / "portable-git").exists() else pathlib.Path(r"C:\Program Files\Git")
+BASH = GIT / "bin/bash.exe"
 # 源码补丁打在 sources/ffmpeg 上，源码包随之带上改动；内容见补丁里的注释
 PATCH = ROOT / "scripts/ffmpeg-lgpl21.patch"
 
 def environment():
     values = dict(os.environ)
-    directories = [LLVM, TOOLS / "nasm", TOOLS / "ffmpeg-build/usr/bin", TOOLS / "ffmpeg-build/bin", TOOLS / "ninja", TOOLS / "pkgconf/bin", PREFIX / "bin", (TOOLS / "portable-git/usr/bin")]
+    directories = [LLVM, TOOLS / "nasm", TOOLS / "ffmpeg-build/usr/bin", TOOLS / "ffmpeg-build/bin", TOOLS / "ninja", TOOLS / "pkgconf/bin", PREFIX / "bin", GIT / "usr/bin"]
     values["PATH"] = os.pathsep.join(map(str, directories)) + os.pathsep + values.get("PATH", "")
     values["CC"] = str(LLVM / "clang.exe")
     values["CXX"] = str(LLVM / "clang++.exe")
