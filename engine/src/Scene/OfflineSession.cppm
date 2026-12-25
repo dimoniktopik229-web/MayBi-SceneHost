@@ -49,6 +49,7 @@ struct SessionConfig {
 struct OfflineOptions {
     uint64_t seed { 0 };
     double epoch_ms { 946684800000.0 };
+    std::optional<double> utc_offset_ms; // see Services::utc_offset_ms
     uint32_t fps_num { 0 }; // both zero: use step(dt); otherwise exact rational FPS
     uint32_t fps_den { 0 };
     bool trace_scene { false };
@@ -96,6 +97,9 @@ public:
     // 加载场景并准备第一帧。帧号从 0 起，dt 在整个作业里固定；预热帧同样走 step，只是不取像素。
     bool init(SessionConfig, RenderInitInfo, OfflineOptions = {});
     bool step(uint64_t frame_index, double dt, const OfflineFrameInput& = {});
+    // Between frames, live playback only: moves the scene's clock to the computer's when they are
+    // apart, after a pause or when frames come late. Animation time does not jump.
+    void syncClock(double now_ms, double utc_offset_ms);
     // 帧与帧之间改用户属性（与作者在属性面板上改值同一条路径）。
     void setUserProperty(std::string_view key, NJson value);
     // 这个属性只在加载时读取（贴图变体、链接源的父级显隐）：要重新加载场景才能生效。

@@ -69,6 +69,20 @@ owe::NJson ParseProperties(const std::string& json) {
     return properties;
 }
 
+double NowMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Asked every frame: the zone or daylight saving can change while a wallpaper runs.
+double UtcOffsetMs() {
+    TIME_ZONE_INFORMATION zone;
+    const DWORD season = GetTimeZoneInformation(&zone);
+    if (season == TIME_ZONE_ID_INVALID) return 0.0;
+    const LONG extra = season == TIME_ZONE_ID_DAYLIGHT ? zone.DaylightBias :
+        season == TIME_ZONE_ID_STANDARD ? zone.StandardBias : 0;
+    return -60000.0 * (zone.Bias + extra);
+}
+
 // Later lines of stdin are property changes: one object with only the changed keys.
 struct PropertyUpdates {
     std::mutex lock;
@@ -124,7 +138,7 @@ int main(int argc, char** argv) {
         std::string scene, assets;
         bool properties_stdin = false;
         unsigned width = 640, height = 360, fps = 30;
-        double epoch_ms = std::chrono::duration<double,std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+        double epoch_ms = NowMs();
         CLI::App app { "MayBi separate experimental live scene companion" };
         app.add_option("--scene", scene)->required();
         app.add_option("--assets", assets);
@@ -132,7 +146,7 @@ int main(int argc, char** argv) {
         app.add_option("--height", height)->check(CLI::Range(16u, 8192u));
         app.add_option("--fps", fps)->check(CLI::Range(1u, 120u));
         app.add_flag("--properties-stdin", properties_stdin, "Read one bounded author-property JSON object from stdin before starting");
-        app.add_option("--epoch-ms", epoch_ms, "Fixed clock origin for repeatable isolated diagnostics")->check(CLI::Range(0.0, 32503680000000.0));
+        auto* fixed_clock = app.add_option("--epoch-ms", epoch_ms, "Fixed clock origin for repeatable isolated diagnostics")->check(CLI::Range(0.0, 32503680000000.0));
         int wideCount = 0;
         auto** wide = CommandLineToArgvW(GetCommandLineW(), &wideCount);
         if (!wide) throw std::runtime_error("command line unavailable");
@@ -175,6 +189,8 @@ int main(int argc, char** argv) {
         options.fps_num = fps; options.fps_den = 1;
         options.epoch_ms = epoch_ms;
         options.live = true;
+        const bool computer_clock = fixed_clock->count() == 0;
+        if (computer_clock) options.utc_offset_ms = UtcOffsetMs();
         owe::OfflineSession session;
         if (!session.init(std::move(config), std::move(info), options)) throw std::runtime_error(session.error());
         // MayBi asks for live changes through the environment, so an older host simply ignores it
@@ -193,6 +209,7 @@ int main(int argc, char** argv) {
         bool errors_reported = false;
         for (uint64_t n = 0;; ++n) {
             if (updates) ApplyUpdates(session, *updates, update_number);
+            if (computer_clock) session.syncClock(NowMs(), UtcOffsetMs());
             if (!session.step(n, dt)) throw std::runtime_error(session.error());
             if (!errors_reported && (logger.errors.load() || !session.sourceScriptErrors().empty())) {
                 // One bad layer or script must not take the whole wallpaper down. Give up only when

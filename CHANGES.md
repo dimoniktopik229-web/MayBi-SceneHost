@@ -4,6 +4,7 @@ GPL-2.0 asks for a note on every changed file, with a date. New entries go on to
 
 | Date | Files | Change |
 | --- | --- | --- |
+| 2026-12-25 | `engine/src/Core/Core.cppm`; `engine/src/Scene/OfflineSession.cpp`, `.cppm`; `engine/src/Scene/Script/Script.cpp`; `engine/tests/tests/script-runtime/script_runtime_tests.cpp` | Live scenes show the computer's local time and catch up after a pause |
 | 2026-12-25 | `engine/src/Core/Core.cppm`; `engine/src/Scene/OfflineSession.cpp`, `.cppm`; `engine/src/Scene/Script/Script.cpp`; `engine/src/Scene/VulkanRender/Resource.cppm`; `engine/tests/tests/script-runtime/script_fault_isolation_tests.cpp` | Live playback goes on when a layer, sound, font or script fails |
 | 2026-12-25 | `engine/src/Scene/Pkg/Parse/Shader/ShaderParser.cpp`, `engine/tests/tests/shader-parse/shader_parse_tests.cpp` | Shaders are valid SPIR-V: no one-component vectors in the `smoothstep` prologue |
 | 2026-12-25 | `scripts/build-ffmpeg-lgpl21.py` | Uses the installed Git for Windows when there is no PortableGit |
