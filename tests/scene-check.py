@@ -7,9 +7,10 @@ On Linux pass --wine; Vulkan then runs on any installed driver, a software one i
 from __future__ import annotations
 
 import argparse
-import copy
+import base64
 import dataclasses
 import json
+import math
 import os
 import pathlib
 import queue
@@ -376,6 +377,93 @@ def check_mouse_click(bench: Bench) -> None:
     host.play(5)
     host.send("mouse 0.5 0.5 1 0", "mouse 0.5 0.5 1 1", "mouse 0.5 0.5 1 0")
     expect_brightness(host, 1.0, "a click shorter than a frame")
+
+
+def sound(first: int, frames: int) -> str:
+    """A loud 200 Hz tone, the same on the left and on the right."""
+    values = [round(26000 * math.sin(2 * math.pi * 200 * (first + i) / 48000)) for i in range(frames)]
+    return "audio " + base64.b64encode(b"".join(struct.pack("<hh", v, v) for v in values)).decode()
+
+
+def expect_reaction_to_sound(host: Host) -> None:
+    host.play(5)
+    host.expect_line("MayBi live: audio 1")
+    quiet = base_brightness(host.play(1))
+    for step in range(60):
+        host.send(sound(step * 1600, 1600))
+        frame = host.play(1)
+    loud = base_brightness(frame)
+    host.play(60)
+    after = base_brightness(host.play(1))
+    assert quiet < 0.03 and loud > 0.1 and after < 0.03, f"quiet {quiet:.2f}, loud {loud:.2f}, after {after:.2f}"
+
+
+def check_sound_in_script(bench: Bench) -> None:
+    expect_reaction_to_sound(bench.start(new_scene(bench.root, """
+        const audio = engine.registerAudioBuffers(16);
+        export function update(value) { return Math.min(1, Math.max(...audio.average)); }"""), live=True))
+
+
+def check_sound_in_shader(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    shader = FRAGMENT.replace("uniform float g_Alpha;", "uniform float g_Alpha;\nuniform float g_AudioSpectrum16Left[16];")
+    shader = shader.replace("    gl_FragColor", """    float loud = 0.0;
+    for (int i = 0; i < 16; i++) loud = max(loud, g_AudioSpectrum16Left[i]);
+    c *= min(loud, 1.0);
+    gl_FragColor""")
+    (bench.root / "shaders/base.frag").write_text(shader, encoding="utf-8")
+    expect_reaction_to_sound(bench.start(scene, live=True))
+
+
+def check_sound_not_wanted(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root), live=True)
+    host.play(5)
+    host.expect_line("MayBi live: audio 0")
+    host.send(sound(0, 1600), "audio ???", "audio ")
+    expect_base_layer(host.play(20))
+
+
+def cover(red: int, green: int = 0, size: int = 256) -> str:
+    return f"cover {size} {size} " + base64.b64encode(bytes((0, green, red, 255)) * (size * size)).decode()
+
+
+def check_song(bench: Bench) -> None:
+    host = bench.start(new_scene(bench.root, """
+        let title = 0, state = 0, picture = 0;
+        export function mediaPropertiesChanged(event) {
+            title = event.title == 'Песня' && event.artist == 'Группа' && event.albumArtist == 'Все' ? 0.25 : 0;
+        }
+        export function mediaPlaybackChanged(event) { state = event.state == 1 ? 0.25 : 0; }
+        export function mediaThumbnailChanged(event) {
+            const main = event.primaryColor, text = event.textColor;
+            picture = event.hasThumbnail && main.x > 0.9 && main.y < 0.1 && text.x > 0.9 && text.y > 0.9 ? 0.25 : 0;
+        }
+        export function update(value) { return 0.25 + title + state + picture; }"""), live=True)
+    host.play(5)
+    host.expect_line("MayBi live: media 1")
+    expect_brightness(host, 0.25, "before any song")
+    host.send('media {"state":"playing","title":"Песня","artist":"Группа","album":"","albumArtist":"Все"}')
+    expect_brightness(host, 0.75, "a song without a cover")
+    host.send(cover(255))
+    expect_brightness(host, 1.0, "a red cover")
+    host.send("media broken", "media [1]", "cover 9999 9999 AAAA", "cover 2 2 AAAA", "cover none")
+    host.send('media {"state":"stopped"}')
+    expect_brightness(host, 0.25, "the music stopped")
+
+
+def check_cover_on_layer(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    material = json.loads((bench.root / "materials/base.json").read_text())
+    material["passes"][0]["usertextures"] = [{"type": "system", "name": "$mediaThumbnail"}]
+    write_json(bench.root / "materials/base.json", material)
+    host = bench.start(scene, live=True)
+    expect_base_layer(host.play(5))
+    # More covers than the program keeps at once.
+    for step in range(1, 8):
+        host.send(cover(step * 32, size=64 + step))
+        expect_brightness(host, step * 32 / 255, f"cover {step}")
+    host.send("cover none")
+    expect_base_layer(host.play(20))
 
 
 def main() -> int:

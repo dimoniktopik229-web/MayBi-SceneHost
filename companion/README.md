@@ -47,6 +47,29 @@ Send one line per button change, so a quick click is not lost. These lines get
 no answer and do not count in `applied N`. Send nothing while playback is paused.
 A host that never sends them gets a still pointer in the middle, as before.
 
+### Music
+
+`MayBi live: media 1` means these lines are understood, again without an answer:
+
+    media {"state":"playing","title":"","artist":"","album":"","albumArtist":""}
+    cover W H BASE64
+    cover none
+    audio BASE64
+
+Send `media` when the song or its state (`playing`, `paused`, `stopped`) changes
+and then `cover`: BGRA rows from the top, 256x256 at most, or `none`. The colours
+that scripts ask for are picked from the cover here.
+
+`MayBi live: audio 1` says that the scene looks at the sound, `audio 0` that it
+does not or no longer does; it comes after the first frame starts and on every
+change. Capture sound only between the two. `audio` carries what the computer
+plays, 48 kHz stereo 16 bit little endian, once per frame (about 1600 stereo
+frames at 30 FPS, 8 KiB of text). After 250 ms without sound the spectrum is
+silent, so nothing has to be sent for silence or while playback is paused.
+
+A line may be 512 KiB long, a line of properties 48 KiB. Damaged lines are
+dropped.
+
 Live property changes also need the engine changes in
 `patches/0001-live-properties.patch` (`git apply -p1` in the source root, after
 the `scenehost-2.1.2-maybi.2` sources).

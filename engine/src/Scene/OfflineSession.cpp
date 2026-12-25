@@ -115,7 +115,8 @@ owe::script::MediaStatus ToScriptMediaStatus(const MediaStatus& status) {
                                       .album            = status.album,
                                       .album_artist     = status.album_artist,
                                       .art_url          = status.art_url,
-                                      .previous_art_url = status.previous_art_url };
+                                      .previous_art_url = status.previous_art_url,
+                                      .art_colors       = status.art_colors };
 }
 
 void MergeProjectUserProperties(const std::filesystem::path& project_dir, NJson& out) {
@@ -189,6 +190,7 @@ struct OfflineSession::Impl {
     FrameClock   offlineClock(uint64_t index) const;
     array<float, 2> pointerInScene(array<float, 2> pointer) const;
     void         syncClock(double now_ms, double utc_offset_ms);
+    std::string  registerMediaCover(uint32_t width, uint32_t height, const std::vector<uint8_t>& bgra);
     void         loadScene(const vulkan::DeviceCapabilities&);
     void         installScene(Box<Scene>, Arc<UniformRuntimeInput>);
     bool         hasScene() const { return m_scene && m_rg.is_some(); }
@@ -211,6 +213,7 @@ struct OfflineSession::Impl {
     bool     m_failed { false };
     uint64_t m_next_frame { 0 };
     double   m_dt { 0.0 };
+    unsigned m_media_covers { 0 };
     Services m_services;
     std::vector<OfflineVideoPlaybackRateOverrideResult> m_video_rate_overrides;
     std::string                                         m_error;
@@ -634,6 +637,12 @@ void OfflineSession::Impl::setUserProperty(std::string_view key, NJson value) {
 void OfflineSession::Impl::applyMediaStatus(const MediaStatus& status) {
     if (! m_scene) return;
 
+    // Materials may only change once the previous GPU frame is done.
+    if (const auto error = m_render->finishPendingFrame(); ! error.empty()) {
+        m_failed = true;
+        m_error  = error;
+        return;
+    }
     owe::script::SetSceneMediaStatus(*m_scene, ToScriptMediaStatus(status));
 
     (void)SceneUserPropertyApplier::ApplyTexture(
@@ -641,6 +650,49 @@ void OfflineSession::Impl::applyMediaStatus(const MediaStatus& status) {
     (void)SceneUserPropertyApplier::ApplyTexture(
         *m_scene, "$mediaPreviousThumbnail", RuntimeTextureProperty(status.previous_art_url));
     if (m_render->inited() && m_rg.is_some()) refreshPreparedMaterialDirtyEvents();
+}
+
+std::string OfflineSession::Impl::registerMediaCover(uint32_t width, uint32_t height,
+                                                      const std::vector<uint8_t>& bgra) {
+    // Current and previous cover are on screen together, so names go round and memory stays bounded.
+    const std::string name = "maybi/cover-" + std::to_string(m_media_covers++ % 4);
+    const auto        key  = rstd::cppstd::as_str(name).unwrap();
+    auto  image            = Arc<Image>::make();
+    image->key             = name;
+    auto& header           = image->header;
+    header.width           = static_cast<std::int32_t>(width);
+    header.height          = static_cast<std::int32_t>(height);
+    header.mapWidth        = header.width;
+    header.mapHeight       = header.height;
+    header.format          = TextureFormat::RGBA8;
+    header.type            = ImageType::PNG;
+    header.count           = 1;
+    header.sample          = TextureSample { TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE,
+                                             TextureFilter::LINEAR, TextureFilter::LINEAR };
+    image->slots.resize(1);
+    auto& slot  = image->slots[0];
+    slot.width  = header.width;
+    slot.height = header.height;
+    slot.mipmaps.resize(1);
+    auto& mipmap  = slot.mipmaps[0];
+    mipmap.width  = header.width;
+    mipmap.height = header.height;
+    mipmap.size   = isize(static_cast<std::ptrdiff_t>(bgra.size()));
+    auto* pixels  = new uint8_t[bgra.size()];
+    for (std::size_t at = 0; at + 4 <= bgra.size(); at += 4) {
+        pixels[at]     = bgra[at + 2];
+        pixels[at + 1] = bgra[at + 1];
+        pixels[at + 2] = bgra[at];
+        pixels[at + 3] = bgra[at + 3];
+    }
+    mipmap.data = ImageDataPtr(pixels, [](uint8_t* data) { delete[] data; });
+
+    SceneTexture texture;
+    texture.url    = name;
+    texture.sample = header.sample;
+    m_scene->RegisterTexture(String::make(key), rstd::move(texture));
+    m_scene->RegisterRuntimeImage(String::make(key), rstd::move(image));
+    return name;
 }
 
 void OfflineSession::Impl::loadScene(const vulkan::DeviceCapabilities& capabilities) {
@@ -1096,6 +1148,15 @@ bool OfflineSession::init(SessionConfig config, RenderInitInfo info, OfflineOpti
 
 bool OfflineSession::step(uint64_t index, double dt, const OfflineFrameInput& input) {
     return m_impl->step(index, dt, input);
+}
+
+std::string OfflineSession::registerMediaCover(uint32_t width, uint32_t height,
+                                               const std::vector<uint8_t>& bgra) {
+    return m_impl->m_scene ? m_impl->registerMediaCover(width, height, bgra) : std::string();
+}
+
+bool OfflineSession::wantsAudio() const {
+    return m_impl->m_scene && m_impl->m_scene->AudioDemand()->Active();
 }
 
 void OfflineSession::syncClock(double now_ms, double utc_offset_ms) {

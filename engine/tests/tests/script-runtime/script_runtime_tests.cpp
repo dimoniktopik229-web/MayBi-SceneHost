@@ -3228,6 +3228,25 @@ TEST(ScriptMedia, DispatchesPropertiesPlaybackAndThumbnailEvents) {
     EXPECT_EQ(std::get<ScalarValue>(fs->last_value()).v, 1.0);
 }
 
+TEST(ScriptMedia, ThumbnailEventCarriesTheCoverColors) {
+    JsRuntime rt;
+    auto*     fs = MakeProbe(rt, "test/media_colors", R"JS(
+        let sum = 0;
+        export function mediaThumbnailChanged(event) {
+            sum = event.primaryColor.x + event.secondaryColor.y * 10 + event.tertiaryColor.z * 100 +
+                event.textColor.x * 1000 + event.highContrastColor.y * 10000;
+        }
+        export function update() { return sum; }
+    )JS");
+    ASSERT_NE(fs, nullptr);
+    MediaStatus status;
+    status.art_url    = "cover";
+    status.art_colors = { { { 0.5f, 0, 0 }, { 0, 0.5f, 0 }, { 0, 0, 0.5f }, { 1, 1, 1 }, { 1, 1, 1 } } };
+    rt.SetMediaStatus(status);
+    rt.TickAll();
+    EXPECT_NEAR(LastScalar(fs), 11055.5, 1e-3);
+}
+
 TEST(ScriptUserProperty, ScriptedOriginLandsAtCenter) {
     JsRuntime   rt;
     FrameInputs fi {};
