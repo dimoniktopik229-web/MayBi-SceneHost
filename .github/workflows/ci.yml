@@ -25,7 +25,8 @@ jobs:
           python-version: "3.12"
 
       # Tools, library sources, built libraries and FFmpeg: about 10 minutes when nothing is cached.
-      - uses: actions/cache@v5
+      - uses: actions/cache/restore@v5
+        id: libraries
         with:
           path: |
             .tools
@@ -37,6 +38,15 @@ jobs:
         run: python scripts/ci-prepare.py
       - name: Build libraries and FFmpeg
         run: python scripts/ci-build.py libraries
+      # Saved here and not at the end, so a failed test does not cost the next run these 10 minutes.
+      - uses: actions/cache/save@v5
+        if: steps.libraries.outputs.cache-hit != 'true'
+        with:
+          path: |
+            .tools
+            .deps
+            build/third-party
+          key: ${{ steps.libraries.outputs.cache-primary-key }}
       - name: Build the engine
         run: python scripts/ci-build.py engine package
       - uses: actions/upload-artifact@v7.0.2
