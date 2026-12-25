@@ -97,6 +97,8 @@ struct MediaStatus {
     std::string album_artist;
     std::string art_url;
     std::string previous_art_url;
+    // Primary, secondary, tertiary, text and high contrast colour of the cover.
+    std::array<std::array<float, 3>, 5> art_colors { { { 1, 1, 1 }, {}, {}, {}, {} } };
 };
 
 // --- runtime ----------------------------------------------------------------

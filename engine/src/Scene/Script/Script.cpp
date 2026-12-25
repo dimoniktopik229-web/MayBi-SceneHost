@@ -4248,11 +4248,15 @@ JSValue MakeMediaThumbnailEvent(JSContext* ctx, const MediaStatus& status) {
         "previousThumbnail",
         JS_NewStringLen(ctx, status.previous_art_url.data(), status.previous_art_url.size()),
         JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, ev, "primaryColor", MakeVec3(ctx, 1, 1, 1), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, ev, "secondaryColor", MakeVec3(ctx, 0, 0, 0), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, ev, "tertiaryColor", MakeVec3(ctx, 0, 0, 0), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, ev, "textColor", MakeVec3(ctx, 0, 0, 0), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, ev, "highContrastColor", MakeVec3(ctx, 0, 0, 0), JS_PROP_C_W_E);
+    auto define_color = [&](const char* name, const std::array<float, 3>& color) {
+        JS_DefinePropertyValueStr(
+            ctx, ev, name, MakeVec3(ctx, color[0], color[1], color[2]), JS_PROP_C_W_E);
+    };
+    define_color("primaryColor", status.art_colors[0]);
+    define_color("secondaryColor", status.art_colors[1]);
+    define_color("tertiaryColor", status.art_colors[2]);
+    define_color("textColor", status.art_colors[3]);
+    define_color("highContrastColor", status.art_colors[4]);
     return ev;
 }
 

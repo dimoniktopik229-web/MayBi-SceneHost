@@ -40,12 +40,13 @@ template<> struct Impl<log::Log, LiveLogger> : ImplBase<LiveLogger> {
 }
 namespace {
 constexpr size_t kMaxPropertyLine = 48 * 1024;
+constexpr size_t kMaxLiveLine = 512 * 1024; // a 256x256 cover in base64 is 342 KiB
 
 // stdin is read with ReadFile, not the CRT: the reader thread is still blocked in it when the
 // process exits, and it must not be holding a CRT stream lock at that point.
-bool ReadStdinLine(std::string& line) {
+bool ReadStdinLine(std::string& line, size_t limit) {
     // Pointer lines come many times a second, so whole blocks are read. Only one thread reads at a time.
-    static char block[4096];
+    static char block[64 * 1024];
     static DWORD count = 0, next = 0;
     line.clear();
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
@@ -59,12 +60,13 @@ bool ReadStdinLine(std::string& line) {
         }
         const char c = block[next++];
         if (c == '\n') return true;
-        if (line.size() >= kMaxPropertyLine) throw std::runtime_error("scene properties exceed 48 KiB");
+        if (line.size() >= limit) throw std::runtime_error("a line on stdin is too long");
         line.push_back(c);
     }
 }
 
 owe::NJson ParseProperties(const std::string& json) {
+    if (json.size() > kMaxPropertyLine) throw std::runtime_error("scene properties exceed 48 KiB");
     auto parsed = owe::ParseNJson(json);
     if (parsed.is_err()) throw std::runtime_error("invalid scene property JSON");
     auto properties = parsed.unwrap();
@@ -96,6 +98,7 @@ double UtcOffsetMs() {
 // Later lines of stdin are property changes: one object with only the changed keys.
 struct LiveUpdates {
     MouseInput mouse;
+    MusicInput music;
     std::mutex lock;
     std::deque<std::string> lines;
 };
@@ -104,8 +107,8 @@ std::shared_ptr<LiveUpdates> ReadUpdates() {
     auto updates = std::make_shared<LiveUpdates>();
     std::thread([updates] {
         try {
-            for (std::string line; ReadStdinLine(line);) {
-                if (updates->mouse.Take(line)) continue;
+            for (std::string line; ReadStdinLine(line, kMaxLiveLine);) {
+                if (updates->mouse.Take(line) || updates->music.Take(line)) continue;
                 std::lock_guard guard(updates->lock);
                 updates->lines.push_back(line);
             }
@@ -139,6 +142,37 @@ void ApplyUpdates(owe::OfflineSession& session, LiveUpdates& updates, unsigned& 
         fprintf(stderr, "MayBi live: %s %u\n", answer, number);
         fflush(stderr);
     }
+}
+
+// The song that plays, for scripts and layers that show it. True when something changed.
+bool UpdateMedia(owe::OfflineSession& session, MusicInput& music, owe::MediaStatus& status) {
+    bool changed = false;
+    if (const auto json = music.TakeMedia()) {
+        auto parsed = owe::ParseNJson(*json);
+        if (parsed.is_ok()) {
+            const auto media = parsed.unwrap();
+            auto text = [&](const char* key) {
+                const auto found = media.is_object() ? media.find(key) : media.end();
+                return found != media.end() && found->is_string() ? found->get<std::string>().substr(0, 4096)
+                                                                  : std::string();
+            };
+            const auto state = text("state");
+            status.state = state == "playing" ? 1 : state == "paused" ? 2 : 0;
+            status.title = text("title");
+            status.artist = text("artist");
+            status.album = text("album");
+            status.album_artist = text("albumArtist");
+            changed = true;
+        }
+    }
+    if (const auto cover = music.TakeCover()) {
+        status.previous_art_url = status.art_url;
+        status.art_url = cover->width == 0 ? "" :
+            session.registerMediaCover(cover->width, cover->height, cover->bgra);
+        status.art_colors = cover->width == 0 ? owe::MediaStatus {}.art_colors : PickColors(*cover);
+        changed = true;
+    }
+    return changed;
 }
 }
 
@@ -189,7 +223,7 @@ int main(int argc, char** argv) {
             // This pipe accepts data only. Do not interpret paths, commands, HTML,
             // or script supplied by a property as host actions.
             std::string json;
-            ReadStdinLine(json);
+            ReadStdinLine(json, kMaxPropertyLine);
             config.user_properties = ParseProperties(json);
         }
         owe::RenderInitInfo info;
@@ -209,11 +243,18 @@ int main(int argc, char** argv) {
         // and this host keeps its old behaviour when started by an older MayBi.
         std::shared_ptr<LiveUpdates> updates;
         unsigned update_number = 0;
+        owe::MediaStatus media;
+        auto sound = std::make_unique<owe::audio::PcmWindow>();
+        sound->generation = 1;
+        sound->sample_rate_hz = owe::audio::kSampleRate;
+        sound->channels = owe::audio::kChannels;
+        sound->frames = owe::audio::kWindowFrames;
+        int sound_wanted = -1;
         if (properties_stdin && GetEnvironmentVariableW(L"MAYBI_SCENE_LIVE", nullptr, 0) > 0) {
             updates = ReadUpdates();
             fprintf(stderr, "MayBi live: properties 1\n");
             // An older MayBi does not know this line and never sends the pointer.
-            fprintf(stderr, "MayBi live: mouse 1\n");
+            fprintf(stderr, "MayBi live: mouse 1\nMayBi live: media 1\n");
             fflush(stderr);
         }
         std::vector<uint8_t> bgra(uint64_t(width) * height * 4);
@@ -230,6 +271,17 @@ int main(int argc, char** argv) {
                 input.cursor_y = mouse.y;
                 input.cursor_in_window = mouse.inside;
                 input.mouse_buttons_down = mouse.buttons;
+                if (UpdateMedia(session, updates->music, media)) input.media = Some(owe::MediaStatus(media));
+                // Tells MayBi when to capture sound: most scenes never look at it.
+                if (const int wanted = session.wantsAudio() ? 1 : 0; wanted != sound_wanted) {
+                    sound_wanted = wanted;
+                    fprintf(stderr, "MayBi live: audio %d\n", wanted);
+                    fflush(stderr);
+                }
+                if (sound_wanted == 1 && updates->music.Window(sound->samples.data())) {
+                    ++sound->sequence;
+                    input.pcm = Some(owe::audio::PcmWindow(*sound));
+                }
             }
             if (computer_clock) session.syncClock(NowMs(), UtcOffsetMs());
             if (!session.step(n, dt, input)) throw std::runtime_error(session.error());

@@ -25,6 +25,8 @@ struct MediaStatus {
     std::string album_artist;
     std::string art_url;
     std::string previous_art_url;
+    // Primary, secondary, tertiary, text and high contrast colour of the cover.
+    std::array<std::array<float, 3>, 5> art_colors { { { 1, 1, 1 }, {}, {}, {}, {} } };
 };
 
 // 加载一个场景要的配置。与帧怎么驱动（离线固定步长还是实时墙钟）无关。
@@ -97,6 +99,11 @@ public:
     // 加载场景并准备第一帧。帧号从 0 起，dt 在整个作业里固定；预热帧同样走 step，只是不取像素。
     bool init(SessionConfig, RenderInitInfo, OfflineOptions = {});
     bool step(uint64_t frame_index, double dt, const OfflineFrameInput& = {});
+    // Makes a cover (BGRA rows from the top) usable as a texture and returns its name for
+    // MediaStatus::art_url. The last few covers are kept.
+    std::string registerMediaCover(uint32_t width, uint32_t height, const std::vector<uint8_t>& bgra);
+    // Whether a shader or script of the scene looks at the sound right now.
+    bool wantsAudio() const;
     // Between frames, live playback only: moves the scene's clock to the computer's when they are
     // apart, after a pause or when frames come late. Animation time does not jump.
     void syncClock(double now_ms, double utc_offset_ms);
