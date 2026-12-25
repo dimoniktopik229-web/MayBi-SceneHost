@@ -16,6 +16,7 @@
 #include <CLI11.hpp>
 #include <new>
 #include "JsonNlohmann.hpp"
+#include "LiveInput.hpp"
 import rstd;
 import rstd.cppstd;
 import rstd.log;
@@ -43,11 +44,20 @@ constexpr size_t kMaxPropertyLine = 48 * 1024;
 // stdin is read with ReadFile, not the CRT: the reader thread is still blocked in it when the
 // process exits, and it must not be holding a CRT stream lock at that point.
 bool ReadStdinLine(std::string& line) {
+    // Pointer lines come many times a second, so whole blocks are read. Only one thread reads at a time.
+    static char block[4096];
+    static DWORD count = 0, next = 0;
     line.clear();
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-    for (char c; ;) {
-        DWORD count = 0;
-        if (!ReadFile(input, &c, 1, &count, nullptr) || count == 0) return !line.empty();
+    for (;;) {
+        if (next == count) {
+            next = 0;
+            if (!ReadFile(input, block, sizeof block, &count, nullptr) || count == 0) {
+                count = 0;
+                return !line.empty();
+            }
+        }
+        const char c = block[next++];
         if (c == '\n') return true;
         if (line.size() >= kMaxPropertyLine) throw std::runtime_error("scene properties exceed 48 KiB");
         line.push_back(c);
@@ -84,16 +94,18 @@ double UtcOffsetMs() {
 }
 
 // Later lines of stdin are property changes: one object with only the changed keys.
-struct PropertyUpdates {
+struct LiveUpdates {
+    MouseInput mouse;
     std::mutex lock;
     std::deque<std::string> lines;
 };
 
-std::shared_ptr<PropertyUpdates> ReadUpdates() {
-    auto updates = std::make_shared<PropertyUpdates>();
+std::shared_ptr<LiveUpdates> ReadUpdates() {
+    auto updates = std::make_shared<LiveUpdates>();
     std::thread([updates] {
         try {
             for (std::string line; ReadStdinLine(line);) {
+                if (updates->mouse.Take(line)) continue;
                 std::lock_guard guard(updates->lock);
                 updates->lines.push_back(line);
             }
@@ -106,7 +118,7 @@ std::shared_ptr<PropertyUpdates> ReadUpdates() {
 
 // Applies every queued change between two frames and answers each one on stderr, in order:
 // "applied N", or "reload N" when only a fresh load of the scene can show it.
-void ApplyUpdates(owe::OfflineSession& session, PropertyUpdates& updates, unsigned& number) {
+void ApplyUpdates(owe::OfflineSession& session, LiveUpdates& updates, unsigned& number) {
     std::deque<std::string> lines;
     {
         std::lock_guard guard(updates.lock);
@@ -195,11 +207,13 @@ int main(int argc, char** argv) {
         if (!session.init(std::move(config), std::move(info), options)) throw std::runtime_error(session.error());
         // MayBi asks for live changes through the environment, so an older host simply ignores it
         // and this host keeps its old behaviour when started by an older MayBi.
-        std::shared_ptr<PropertyUpdates> updates;
+        std::shared_ptr<LiveUpdates> updates;
         unsigned update_number = 0;
         if (properties_stdin && GetEnvironmentVariableW(L"MAYBI_SCENE_LIVE", nullptr, 0) > 0) {
             updates = ReadUpdates();
             fprintf(stderr, "MayBi live: properties 1\n");
+            // An older MayBi does not know this line and never sends the pointer.
+            fprintf(stderr, "MayBi live: mouse 1\n");
             fflush(stderr);
         }
         std::vector<uint8_t> bgra(uint64_t(width) * height * 4);
@@ -208,9 +222,17 @@ int main(int argc, char** argv) {
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(dt));
         bool errors_reported = false;
         for (uint64_t n = 0;; ++n) {
-            if (updates) ApplyUpdates(session, *updates, update_number);
+            owe::OfflineFrameInput input;
+            if (updates) {
+                ApplyUpdates(session, *updates, update_number);
+                const auto mouse = updates->mouse.NextFrame();
+                input.cursor_x = mouse.x;
+                input.cursor_y = mouse.y;
+                input.cursor_in_window = mouse.inside;
+                input.mouse_buttons_down = mouse.buttons;
+            }
             if (computer_clock) session.syncClock(NowMs(), UtcOffsetMs());
-            if (!session.step(n, dt)) throw std::runtime_error(session.error());
+            if (!session.step(n, dt, input)) throw std::runtime_error(session.error());
             if (!errors_reported && (logger.errors.load() || !session.sourceScriptErrors().empty())) {
                 // One bad layer or script must not take the whole wallpaper down. Give up only when
                 // nothing at all is drawn: MayBi then shows the cover instead of an empty screen.
