@@ -663,6 +663,66 @@ def check_text_mixed_in(bench: Bench) -> None:
     assert abs(seen[2] - 128) < 6 and seen[:2] == (0, 0), f"half of red looks like {seen}"
 
 
+def black_box(frame: bytes) -> tuple[int, int, int, int]:
+    """Left, top, right and bottom edge of everything black, in scene units from the lower left corner."""
+    places = [divmod(at, WIDTH) for at in range(WIDTH * HEIGHT) if not any(frame[at * 4:at * 4 + 3])]
+    assert places, "nothing black in the picture"
+    rows, columns = zip(*places)
+    return 2 * min(columns), 128 - 2 * min(rows), 2 * max(columns) + 2, 126 - 2 * max(rows)
+
+
+def check_text_wraps(bench: Bench) -> None:
+    """A long line goes on in the next row inside the width given for it, and rows past the limit are left out."""
+    scene = new_scene(bench.root)
+    for text, x in (("HH HH HH HH", 64), ("HHHHHH", 192)):
+        add_text(bench.root, scene, text, 32, f"{x} 64 0", color="0 0 0", size="32 32", limitwidth=True, maxwidth=80,
+                 limitrows=True, maxrows=3)
+    frame = bench.start(scene).play(10)
+    for x in (64, 192):
+        seen = ["#" if pixel(frame, x / 256, (y + 0.5) / HEIGHT) == (0, 0, 0) else "." for y in range(HEIGHT)]
+        rows = "".join(seen).replace(".", " ").split()
+        assert len(rows) == 3, f"the text at {x} has {len(rows)} rows"
+    left, top, right, bottom = black_box(frame)
+    assert left >= 24 and right <= 232, f"the text runs from {left} to {right}"
+
+
+def check_text_carries_layer(bench: Bench) -> None:
+    """A layer tied to text stands at the place of the text, whichever edge of the text is at that place."""
+    scene = new_scene(bench.root)
+    text = add_text(bench.root, scene, "HHH", 32, "160 96 0", horizontalalign="right", verticalalign="top")
+    add_layer(bench.root, scene, "tied", (32, 32), "0 -64 0", COLOUR)["parent"] = text["id"]
+    scene["objects"][-1]["color"] = "0 0 0"
+    seen = black_box(bench.start(scene).play(10))
+    assert seen == (144, 48, 176, 16), f"the layer stands at {seen}"
+
+
+def check_text_same_height(bench: Bench) -> None:
+    """Text drawn at once and text with an effect stand equally high, by any edge."""
+    for edge in ("top", "center", "bottom"):
+        scene = new_scene(bench.root)
+        for x in (64, 192):
+            text = add_text(bench.root, scene, "H", 40, f"{x} 64 0", color="0 0 0", verticalalign=edge, size="40 40")
+        add_effect(bench.root, text)
+        frame = bench.start(scene).play(10)
+        seen = [[y for y in range(HEIGHT) if pixel(frame, x / 256, (y + 0.5) / HEIGHT) == (0, 0, 0)]
+                for x in (64, 192)]
+        bench.host.close()
+        assert seen[0] == seen[1], f"by the {edge} edge the rows are {seen}"
+
+
+def check_text_keeps_picture_behind(bench: Bench) -> None:
+    """An effect on text gets the picture behind the text the right way up."""
+    scene = new_scene(bench.root)
+    text = add_text(bench.root, scene, "p", 32, "128 64 0", color="0 0 0", size="128 96")
+    add_effect(bench.root, text)
+    (bench.root / "shaders/effects/keep.frag").write_text(
+        KEEP.replace("texSample2D(g_Texture0, v_TexCoord)", "vec4(texSample2D(g_Texture0, v_TexCoord).rgb, 1.0)"),
+        encoding="utf-8")
+    frame = bench.start(scene).play(10)
+    got = [pixel(frame, x, y) for y in (0.2, 0.49, 0.51, 0.8) for x in (0.42, 0.65)]
+    assert got == [RED, GREEN] * 2 + [BLUE, YELLOW] * 2, f"the picture behind the text looks wrong: {got}"
+
+
 def check_effect_switched_off(bench: Bench) -> None:
     """A layer placed by its lower edge stays there while a script keeps its only effect off."""
     scene = new_scene(bench.root)
