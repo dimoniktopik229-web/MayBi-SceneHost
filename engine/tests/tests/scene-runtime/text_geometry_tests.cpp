@@ -91,7 +91,8 @@ TEST(TextLayouter, TabIsIgnoredWithoutAControlQuad) {
 }
 
 TEST(TextLayouter, LayoutOriginPreservesFontBaselineAcrossTextChanges) {
-    auto font = owe::text::FontCache::ResolveSystemFont("systemfont_monospace");
+    auto font = owe::text::FontCache::ResolveSystemFont(
+        "systemfont_monospace", /*fallback_to_any=*/true, nullptr);
     ASSERT_NE(font.bytes, nullptr);
     owe::text::FontCache cache;
     auto*                face = cache.GetFace(font, 64);
