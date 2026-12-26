@@ -132,6 +132,18 @@ Option<Arc<UniformCameraResolver>> FinalizeRuntimeLayerSources(SceneParseContext
         state->camera            = camera_for(*draft.node);
         state->active_camera     = Some((*active).clone());
         state->effect_projection = draft.effect_projection;
+        if (draft.effect_projection) {
+            // The copied background is sampled where the layer is drawn, parallax included.
+            state->parallax_shift =
+                ShareCallable([uniform_state = context.uniform_state.clone(),
+                               layer_node    = draft.effect_projection->node.clone(),
+                               camera        = (*active).clone()](SceneRenderViewKind view) {
+                    const auto* node_state =
+                        uniform_state->FindNodeState(layer_node.as_ptr().as_raw_ptr());
+                    if (node_state == nullptr) return rstd::array<float, 2> { 0.0f, 0.0f };
+                    return uniform_state->ComputeParallaxOffset(*node_state, *camera, view);
+                });
+        }
         const auto source = registrar->Register(
             std::make_unique<text::TextUniformSource>(text::TextUniformSource { rstd::move(state) }));
         (void)writer->AttachNode(*node_id, source, i32());

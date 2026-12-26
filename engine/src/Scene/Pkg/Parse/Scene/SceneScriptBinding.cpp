@@ -301,32 +301,6 @@ Option<Vector3f> ScriptValueAsVec3(const script::ScriptValue& value, const Vecto
     return Some(next);
 }
 
-bool IsFractionSliderProperty(const SceneParseContext& context, const NJson& binding) {
-    if (context.user_properties == nullptr || ! binding.is_object()) return false;
-    const auto* user = Find(binding, "user");
-    if (user == nullptr || ! user->is_string()) return false;
-    const auto* prop = Find(*context.user_properties, user->get_ref<const std::string&>());
-    if (prop == nullptr || ! prop->is_object()) return false;
-    const auto* type = Find(*prop, "type");
-    if (type == nullptr || ! type->is_string() || type->get_ref<const std::string&>() != "slider")
-        return false;
-    const auto* fraction = Find(*prop, "fraction");
-    return fraction != nullptr && fraction->is_boolean() && fraction->get<bool>();
-}
-
-NJson ScriptPropertiesForField(const SceneParseContext& context, std::string_view field,
-                               const NJson& properties, const wpscene::ScriptBinding& binding) {
-    NJson props = properties;
-    if (field != "scale" || binding.source.find("/10000") == std::string::npos ||
-        ! props.is_object())
-        return props;
-
-    for (auto& [key, item] : props.items()) {
-        if (IsFractionSliderProperty(context, item)) item["__scriptValueScale"] = 50.0;
-    }
-    return props;
-}
-
 NJson ScriptInitialValueForField(std::string_view field, const NJson& value) {
     if (field != "angles") return value;
 
@@ -457,8 +431,6 @@ void WireFieldScripts(SceneParseContext& context, const Arc<SceneNode>& node_sp,
             continue;
         }
         std::string sha = utils::genSha1(std::span<const char>(sb.source));
-        auto props =
-            ScriptPropertiesForField(context, field, binding.ScriptProperties(), sb);
         auto initial_value = ScriptInitialValueForField(field, sb.initial_value);
         Option<Arc<SceneAnimationPlayback>> animation;
         if (binding.animation.is_some())
@@ -466,7 +438,7 @@ void WireFieldScripts(SceneParseContext& context, const Arc<SceneNode>& node_sp,
         auto* fs = rt.MakeFieldScript(sb.source,
                                       sha,
                                       kind,
-                                      props,
+                                      binding.ScriptProperties(),
                                       initial_value,
                                       script::ScriptBindingContext::ForLayer(
                                           node, binding.field.as_str(), rstd::move(animation)));
