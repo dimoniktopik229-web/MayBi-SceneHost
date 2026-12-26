@@ -71,7 +71,7 @@ auto BuildMaterial(fs::VFS&, ShaderCache&, const SceneShaderEnvironment&, const 
                    GeometryStageRequirement = GeometryStageRequirement::None,
                    const InternalShaderSource* = nullptr)
     -> Result<MaterialBuild, MaterialBuildError>;
-auto ApplyImageColorBlend(wpscene::Material&, const wpscene::ImageObject&) -> Option<BlendMode>;
+auto ApplyLayerColorBlend(wpscene::Material&, i32 color_blend_mode) -> Option<BlendMode>;
 auto NeutralColorUniforms(ShaderValueMap) -> ShaderValueMap;
 auto CountVisibleImageEffects(std::span<const wpscene::ImageEffect>) -> i32;
 void ParseSpecTexName(std::string&, const wpscene::Material&, const ShaderInfo&, Scene&);
