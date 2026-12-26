@@ -526,6 +526,8 @@ void ParseModelObjImpl(SceneParseContext& context, wpscene::ModelObject& model_o
             while (submesh.index_arrays.size() > 1) submesh.index_arrays.pop_back();
         }
         submesh.material_slot = material_slot;
+        if (model_puppet_layer.is_some())
+            MdlParser::BindDrawOrder(submesh, mdl_mesh, (*model_puppet_layer).clone());
     }
 
     if (mesh->Submeshes().empty()) {

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WIDTH, HEIGHT, FPS = 128, 64, 30
@@ -47,6 +48,24 @@ void main() {
     // A moving mark: two frames in a row are never the same.
     if (abs(p.x - fract(g_Time)) < 0.04 && abs(p.y - 0.5) < 0.1) c = vec3(1.0);
     gl_FragColor = vec4(c * g_Alpha, 1.0) * texSample2D(g_Texture0, p);
+}
+"""
+PUPPET_VERTEX = """uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+#if SKINNING
+uniform mat4x3 g_Bones[BONECOUNT];
+attribute uvec4 a_BlendIndices;
+attribute vec4 a_BlendWeights;
+#endif
+void main() {
+    vec3 place = a_Position;
+#if SKINNING
+    place = mul(vec4(a_Position, 1.0), g_Bones[a_BlendIndices.x] * a_BlendWeights.x);
+#endif
+    v_TexCoord = a_TexCoord;
+    gl_Position = mul(g_ModelViewProjectionMatrix, vec4(place, 1.0));
 }
 """
 
@@ -78,6 +97,75 @@ def add_layer(root: pathlib.Path, scene: dict, name: str, size: tuple[int, int],
     (root / f"shaders/{name}.vert").write_text(VERTEX, encoding="utf-8")
     (root / f"shaders/{name}.frag").write_text(fragment, encoding="utf-8")
     return layer
+
+
+@dataclasses.dataclass
+class Clip:
+    """A puppet animation at 30 frames a second. `x` moves each bone, `order` is its place in the pile."""
+    id: int
+    x: list[list[float]]
+    order: list[list[float]] | None = None
+
+
+def add_puppet(root: pathlib.Path, scene: dict, colours: list[str], rest: list[float], clips: list[Clip],
+               playing: list[dict], origin: str = "128 64 0", newest: bool = False) -> None:
+    """A puppet of 64x64 squares, each on its own bone that rests at x. `newest` writes MDLV 26 with MDLA 7."""
+    def text(value: str) -> bytes:
+        return value.encode() + b"\0"
+
+    def block(tag: str, body: bytes) -> bytes:
+        return text(tag) + struct.pack("<I", len(model) + len(tag) + 5 + len(body)) + body
+
+    vertices, indices, parts = b"", b"", b""
+    for bone, x in enumerate(rest):
+        for corner in ((-32, -32), (32, -32), (32, 32), (-32, 32)):
+            vertices += struct.pack("<3f4I4f2f", x + corner[0], corner[1], 0, bone, 0, 0, 0, 1, 0, 0, 0,
+                                    (bone + 0.5) / len(rest), 0.5)
+        indices += struct.pack("<6H", *(bone * 4 + i for i in (0, 1, 2, 0, 2, 3)))
+        parts += struct.pack("<4I", bone, 0, bone * 6, 6)
+    mesh = text("materials/puppet.json") + struct.pack("<I6fI", 0, -128, -64, 0, 128, 64, 0, 0x01800008)
+    mesh += struct.pack("<I", len(vertices)) + vertices + struct.pack("<I", len(indices)) + indices
+    mesh += b"\0\1" + struct.pack("<I", len(parts)) + parts + struct.pack("<I", 0)
+    model = text("MDLV0026" if newest else "MDLV0023") + struct.pack("<3I", 1, 1, 1) + mesh
+    if newest:
+        model += struct.pack("<2I", 0, 0)  # model flags, mesh groups
+
+    bones = b"".join(text(f"bone{i}") + struct.pack("<iII16f", 0, 0xffffffff, 64, 1, 0, 0, 0, 0, 1, 0, 0,
+                                                    0, 0, 1, 0, x, 0, 0, 1) + text("{}")
+                     for i, x in enumerate(rest))
+    model += block("MDLS0004", struct.pack("<2H", len(rest), 0) + bones + struct.pack("<HB2I", 0, 0, 0, 0)
+                   + b"\0\0\0")  # no pivots, bone indices or bone depths
+
+    body = struct.pack("<I", len(clips))
+    for number, clip in enumerate(clips):
+        length = len(clip.x[0]) - 1
+        body += struct.pack("<iI", clip.id, 0) + text(f"clip{clip.id}") + text("loop")
+        body += struct.pack("<fiII", 30, length, 0, len(rest))
+        for track in clip.x:
+            body += struct.pack("<iI", 0, 36 * len(track))
+            body += b"".join(struct.pack("<9f", x, 0, 0, 0, 0, 0, 1, 1, 1) for x in track)
+        body += struct.pack("<I2B6fB", 0, 0, 0, -128, -64, 0, 128, 64, 0, clip.order is not None)
+        for curve in clip.order or []:
+            body += struct.pack(f"<2I{len(curve)}f", 0, 4 * len(curve), *curve)
+        body += struct.pack("<I", 0)  # events
+        if newest:
+            body += struct.pack("<4I", 1, 2, 0, 4) + b"\1\2\3\4"  # an extension nobody knows
+        elif number + 1 < len(clips):
+            body += struct.pack("<I", 0)
+    model += block("MDLA0007" if newest else "MDLA0006", body + (b"\0" * 12 if newest else b"")) + b"\0"
+    (root / "models/puppet.mdl").write_bytes(model)
+
+    pick = "".join(f"if (v_TexCoord.x * {len(rest)}.0 > {i}.0) c = vec3({colour}); "
+                   for i, colour in enumerate(colours))
+    layer = add_layer(root, scene, "puppet", (256, 128), origin, fragment=f"""varying vec2 v_TexCoord;
+uniform sampler2D g_Texture0;
+void main() {{ vec3 c = vec3(0.0); {pick} gl_FragColor = vec4(c, 1.0) * texSample2D(g_Texture0, v_TexCoord); }}
+""")
+    (root / "shaders/puppet.vert").write_text(PUPPET_VERTEX, encoding="utf-8")
+    write_json(root / "models/puppet.json", {"material": "materials/puppet.json", "puppet": "models/puppet.mdl",
+                                             "width": 256, "height": 128, "autosize": False})
+    layer["animationlayers"] = [{"id": 100 + i, "rate": 1.0, "visible": True, "blend": 1.0, **one}
+                                for i, one in enumerate(playing)]
 
 
 def new_scene(root: pathlib.Path, script: str = "", height: int = 128) -> dict:
@@ -157,14 +245,25 @@ class Host:
         for _ in range(count):
             data = self.frame(45.0 if not self.started else 10.0)
             self.started = True
+        self.last = data
         return data
 
     started = False
+    last: bytes | None = None
 
     def close(self) -> None:
         self.process.kill()
         self.requests.put(False)
         self.process.wait(10)
+
+
+def write_picture(path: pathlib.Path, frame: bytes) -> None:
+    """A frame as PNG, to look at."""
+    rows = b"".join(b"\0" + b"".join(bytes((frame[i + 2], frame[i + 1], frame[i])) for i in
+                                     range(y * WIDTH * 4, (y + 1) * WIDTH * 4, 4)) for y in range(HEIGHT))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body)) for kind, body in
+        ((b"IHDR", struct.pack(">2I5B", WIDTH, HEIGHT, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(rows)), (b"IEND", b""))))
 
 
 def pixel(frame: bytes, x: float, y: float) -> tuple[int, int, int]:
@@ -466,10 +565,63 @@ def check_cover_on_layer(bench: Bench) -> None:
     expect_base_layer(host.play(20))
 
 
+# Colours of the squares of a puppet: in the shader, then as they come out (BGR).
+WHITE_AND_BLACK, WHITE, BLACK = ["1.0", "0.0"], (255, 255, 255), (0, 0, 0)
+
+
+def squares(frame: bytes) -> dict[str, list[int]]:
+    """Which columns, of 8 across the picture, the white and the black square cover at 40 % of the height."""
+    row = [pixel(frame, (x + 0.5) / 8, 0.4) for x in range(8)]
+    return {name: [x for x, seen in enumerate(row) if seen == colour]
+            for name, colour in (("white", WHITE), ("black", BLACK))}
+
+
+def check_puppet_clip(bench: Bench) -> None:
+    """A clip whose id is above 100000 moves both squares away from where they rest."""
+    scene = new_scene(bench.root)
+    clips = [Clip(7, [[-96, -96], [-96, -96]]), Clip(101896, [[-32, -32], [32, 32]])]
+    add_puppet(bench.root, scene, WHITE_AND_BLACK, [0, 0], clips, [{"animation": 101896}])
+    seen = squares(bench.start(scene).play(10))
+    assert seen == {"white": [2, 3], "black": [4, 5]}, f"the puppet stands wrong: {seen}"
+
+
+def check_puppet_newest_format(bench: Bench) -> None:
+    scene = new_scene(bench.root)
+    clips = [Clip(1, [[0, 0], [0, 0]]), Clip(2, [[-32, -32], [32, 32]])]
+    add_puppet(bench.root, scene, WHITE_AND_BLACK, [0, 0], clips, [{"animation": 2}], newest=True)
+    seen = squares(bench.start(scene).play(10))
+    assert seen == {"white": [2, 3], "black": [4, 5]}, f"the puppet stands wrong: {seen}"
+
+
+def check_puppet_additive(bench: Bench) -> None:
+    """An additive clip adds how far it is from the rest pose, not from its own first frame."""
+    scene = new_scene(bench.root)
+    clips = [Clip(1, [[-64, -64], [0, 0]]), Clip(2, [[-64, -64], [96, 96]])]
+    add_puppet(bench.root, scene, WHITE_AND_BLACK, [-64, 32], clips,
+               [{"animation": 1}, {"animation": 2, "additive": True}])
+    seen = squares(bench.start(scene).play(10))
+    assert seen == {"white": [1, 2], "black": [5, 6]}, f"the puppet stands wrong: {seen}"
+
+
+def check_puppet_draw_order(bench: Bench) -> None:
+    """Two squares in one place take turns on top."""
+    scene = new_scene(bench.root)
+    still = [0.0] * 31
+    clips = [Clip(1, [still, still], order=[still, [-1.0] * 15 + [1.0] * 16])]
+    add_puppet(bench.root, scene, WHITE_AND_BLACK, [0, 0], clips, [{"animation": 1}])
+    host = bench.start(scene)
+    seen = [squares(host.play(1)) for _ in range(60)]
+    white, black = {"white": [3, 4], "black": []}, {"white": [], "black": [3, 4]}
+    assert all(one in (white, black) for one in seen), f"the puppet looks wrong: {seen[0]}"
+    turns = 1 + sum(one != two for one, two in zip(seen, seen[1:]))
+    assert 4 <= turns <= 5, f"the squares swapped places {turns - 1} times in 2 s"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=pathlib.Path, default=ROOT / "dist/SceneHost/MayBi.SceneHost.exe")
     parser.add_argument("--wine", help="run the program through this wine64")
+    parser.add_argument("--pictures", type=pathlib.Path, help="keep the last frame of every scene in this folder")
     parser.add_argument("checks", nargs="*", help="names without check_, all by default")
     options = parser.parse_args()
     command = ([options.wine] if options.wine else []) + [str(options.host.resolve())]
@@ -496,6 +648,9 @@ def main() -> int:
                 for line in (bench.host.errors[:12] if bench.host else []):
                     print("        " + line[:300], flush=True)
             finally:
+                if options.pictures and bench.host and bench.host.last:
+                    options.pictures.mkdir(parents=True, exist_ok=True)
+                    write_picture(options.pictures / f"{name}.png", bench.host.last)
                 if bench.host:
                     bench.host.close()
     if failed:

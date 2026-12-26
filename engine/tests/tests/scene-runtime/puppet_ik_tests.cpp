@@ -318,6 +318,9 @@ TEST(PuppetTrackAuthorship, PreservesDefaultThresholdEmptyAndMissingTrackPoses) 
     samples[6].position.x() = 4.0f;
     const std::array expected { false, false, false, false, true, true, true };
     auto puppet = Arc<owe::Puppet>::make();
+    // Only puppets without a reference pose guess which tracks the author left alone;
+    // newer files say it in the track flags.
+    puppet->additive_uses_first_frame = true;
     auto& animation = puppet->anims.emplace_back();
     animation.id = 7;
     animation.fps = 1.0;

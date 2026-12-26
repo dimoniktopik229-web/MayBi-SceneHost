@@ -58,6 +58,7 @@ struct Mdl {
             uint32_t id;
             uint32_t start;
             uint32_t size;
+            int32_t  draw_order_offset { 0 };
         };
         Vec<array<float, 2>> part_uv2;
         Vec<uint32_t>        part_uv2_pad;
@@ -73,6 +74,13 @@ struct Mdl {
         Vec<MaskBlock> masks;
     };
     Vec<Mesh> meshes;
+
+    struct MeshGroup {
+        rstd::uint16_t           selected { 0xffff };
+        Vec<Vec<rstd::uint32_t>> entries;
+    };
+    rstd::uint32_t model_flags {};
+    Vec<MeshGroup> mesh_groups;
 
     rstd::int32_t mdls { 1 };
     rstd::int32_t mdla { 1 };
@@ -136,6 +144,7 @@ public:
     static void GenMaskSubmeshFromMdl(SceneMesh::Submesh& submesh, const Mdl::Mesh& src,
                                       slice<uint32_t> clip_part_ids,
                                       array<float, 2> texcoord_scale = { 1.0f, 1.0f });
+    static void BindDrawOrder(SceneMesh::Submesh&, const Mdl::Mesh&, Arc<PuppetLayer>);
 };
 
 } // namespace owe

@@ -23,21 +23,6 @@ static void DiagnosePuppetIk(Services* services, const char* reason) {
         services->diagnose("puppet IK runtime failed: " + std::string(reason), true);
 }
 
-static double SampleBoneCurve(const Vec<Puppet::BoneFrameCurve>& curves, usize bone_index,
-                              const Puppet::Animation::InterpolationInfo& info) {
-    if (bone_index >= curves.len()) return 1.0;
-    const auto& values = curves[bone_index].values;
-    if (values.is_empty()) return 1.0;
-
-    auto sample = [&](usize frame) {
-        const auto i = frame < values.len() ? frame : values.len() - usize(1);
-        return static_cast<double>(values[i]);
-    };
-    const double a = sample(info.frame_a);
-    const double b = sample(info.frame_b);
-    return a * (1.0 - info.t) + b * info.t;
-}
-
 static bool IsTextureChannelTrack(const Puppet::Animation& animation, const Vec<float>& values) {
     if (animation.length < 0) return false;
     return values.len() == usize(static_cast<size_t>(animation.length) + 1);
@@ -62,13 +47,6 @@ static usize TextureChannelTrackCount(const Puppet::Animation& animation) {
         if (IsTextureChannelTrack(animation, track)) ++count;
     }
     return count;
-}
-
-static double LayerBoneBlend(const Puppet::Animation& anim, usize bone_index,
-                             const Puppet::Animation::InterpolationInfo& info, double layer_blend) {
-    double blend = layer_blend * SampleBoneCurve(anim.blend_curves, bone_index, info);
-    blend *= SampleBoneCurve(anim.scalar_curves, bone_index, info);
-    return std::max(0.0, blend);
 }
 
 static bool HasAuthoredTrack(const Puppet::BoneTrack& track) {
@@ -99,6 +77,14 @@ static Quaterniond ToQuaternion(Vector3f euler) {
            AngleAxis<double>(euler.y(), axis[usize(1)]) *
            AngleAxis<double>(euler.x(), axis[usize(0)]);
 };
+
+static Quaterniond NlerpShortest(const Quaterniond& a, const Quaterniond& b, double t) {
+    Quaterniond  result;
+    const double signed_t = a.dot(b) < 0.0 ? -t : t;
+    result.coeffs()       = a.coeffs() * (1.0 - t) + b.coeffs() * signed_t;
+    result.normalize();
+    return result;
+}
 
 static BindLinear DecomposeBindLinear(const Matrix3f& linear) {
     Matrix3f rot = linear;
@@ -167,12 +153,6 @@ void Puppet::prepared() {
             }
         }
     }
-
-    m_final_affines.clear();
-    m_final_affines.reserve(bones.len());
-    for (usize i {}; i < bones.len(); ++i) {
-        m_final_affines.emplace_back(Affine3f::Identity());
-    }
 }
 
 Option<usize> Puppet::attachmentIndex(ref<str> name) const noexcept {
@@ -188,19 +168,13 @@ Option<Eigen::Affine3f> Puppet::attachmentBindTransform(usize index) const noexc
     return Some(rstd::move(transform));
 }
 
-slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) noexcept {
-    puppet_layer.updateInterpolation(time);
+slice<Eigen::Affine3f> PuppetLayer::genFrame(double time) noexcept {
+    updateInterpolation(time);
+    const auto& bones                     = m_puppet->bones;
+    const bool  world_anchored_bones      = m_puppet->world_anchored_bones;
+    const bool  additive_uses_first_frame = m_puppet->additive_uses_first_frame;
 
-    // TRS skinning is required: WE puppets animate scale (e.g. blink uses
-    // frame.scale.y → ~0). A pure-translation g_Bones would shift the
-    // whole sprite as a unit; intra-sprite compression needs non-identity
-    // linear so vertices within the sprite get differential treatment.
-    // Standard LBS: per-bone local affine = T(pos) · R(quat) · Diag(scale).
-    // Chained through parent's anim transform, then M_skin = A_world · inv_bind.
-    // WE anim convention: frame[0] is the replacement anchor pose for a bone.
-    // MDLA blend curves decide which dense bone-track slots are active for each
-    // animation layer; inactive bones keep bind pose instead of being diluted by
-    // unrelated replacement layers.
+    // Compose local TRS along the animation hierarchy before applying inverse binds.
     for (usize i {}; i < m_final_affines.len(); ++i) {
         const auto& bone   = bones[i];
         auto&       affine = m_final_affines[i];
@@ -217,14 +191,14 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
         }
 
         const Puppet::BoneFrame* replace_base_frame { nullptr };
-        for (const auto& layer : puppet_layer.m_layers) {
-            if (layer.anim == nullptr || ! layer.anim_layer.visible || layer.anim_layer.additive)
+        for (const auto& layer : m_layers) {
+            if (! additive_uses_first_frame || layer.anim == nullptr ||
+                ! layer.anim_layer.visible || layer.IsAdditiveTransform())
                 continue;
             if (i >= layer.anim->bone_tracks.len()) continue;
             const auto& track = layer.anim->bone_tracks[i];
-            if (! track.has_authored_frames) continue;
-            const double blend =
-                LayerBoneBlend(*layer.anim, i, layer.interp_info, layer.anim_layer.blend);
+            if (! track.HasTransformSamples() || ! track.has_authored_frames) continue;
+            const double blend = std::max(0.0, layer.anim_layer.blend);
             if (blend <= 0.0) continue;
             replace_base_frame = std::addressof(track.frames[usize()]);
             break;
@@ -234,49 +208,82 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
         // bones (matches world_bind's pretranslate in prepared()) and is added
         // after layer deltas so the replacement anchor stays in puppet space.
         const BindLinear bind_linear = DecomposeBindLinear(bone.local_bind.linear());
+        // Older MDLS stores a separate animation rest pose; the mesh bind pose
+        // may still describe the unpacked pieces, not the assembled puppet.
+        const auto& animation_reference =
+            bone.animation_reference.is_some() ? *bone.animation_reference : bone.local_bind;
+        const auto animation_linear = DecomposeBindLinear(animation_reference.linear());
 
-        Vector3f trans { replace_base_frame != nullptr ? replace_base_frame->position
-                                                       : bone.local_bind.translation() };
-        Vector3f scale { replace_base_frame != nullptr ? replace_base_frame->scale
-                                                       : bind_linear.scale };
-        // quat absorbs the anchor rotation directly. Each layer multiplies in its
-        // frame delta from frame[0], whose delta is identity.
-        Quaterniond       quat { replace_base_frame != nullptr ? replace_base_frame->quaternion
-                                                               : bind_linear.rotation };
+        const auto& initial_reference =
+            additive_uses_first_frame ? bone.local_bind : animation_reference;
+        const auto& initial_linear = additive_uses_first_frame ? bind_linear : animation_linear;
+        Vector3f    trans { replace_base_frame != nullptr ? replace_base_frame->position
+                                                          : initial_reference.translation() };
+        Vector3f    scale { replace_base_frame != nullptr ? replace_base_frame->scale
+                                                          : initial_linear.scale };
+        Quaterniond quat { replace_base_frame != nullptr ? replace_base_frame->quaternion
+                                                         : initial_linear.rotation };
         const Quaterniond ident { Quaterniond::Identity() };
 
-        for (auto& layer : puppet_layer.m_layers) {
+        for (auto& layer : m_layers) {
             auto& alayer = layer.anim_layer;
             if (layer.anim == nullptr || ! alayer.visible) continue;
             if (i >= layer.anim->bone_tracks.len()) continue;
 
             auto& info  = layer.interp_info;
             auto& track = layer.anim->bone_tracks[i];
-            if (! track.has_authored_frames) continue;
+            if (! track.HasTransformSamples() ||
+                (additive_uses_first_frame && ! track.has_authored_frames))
+                continue;
+            if (info.frame_a >= track.frames.len() || info.frame_b >= track.frames.len()) continue;
             auto& frame_base = track.frames[usize()];
             auto& frame_a    = track.frames[info.frame_a];
             auto& frame_b    = track.frames[info.frame_b];
 
             double t     = info.t;
             double one_t = 1.0 - info.t;
-            double blend = LayerBoneBlend(*layer.anim, i, info, alayer.blend);
+            // Per-bone scalar curves do not mask TRS, including zero-scale eyelid poses.
+            double blend = std::max(0.0, alayer.blend);
             if (blend <= 0.0) continue;
 
-            auto frame_a_quat_delta = frame_a.quaternion * frame_base.quaternion.conjugate();
-            auto frame_b_quat_delta = frame_b.quaternion * frame_base.quaternion.conjugate();
-            auto pos_a_delta        = frame_a.position - frame_base.position;
-            auto pos_b_delta        = frame_b.position - frame_base.position;
-            auto scale_a_delta      = frame_a.scale - frame_base.scale;
-            auto scale_b_delta      = frame_b.scale - frame_base.scale;
-
-            quat *= frame_a_quat_delta.slerp(t, frame_b_quat_delta).slerp(1.0 - blend, ident);
-            if (alayer.additive) {
-                trans += blend * (pos_a_delta * one_t + pos_b_delta * t);
-                scale += blend * (scale_a_delta * one_t + scale_b_delta * t);
-            } else {
-                trans += blend * (pos_a_delta * one_t + pos_b_delta * t);
-                scale += blend * (scale_a_delta * one_t + scale_b_delta * t);
+            if (! additive_uses_first_frame && ! layer.IsAdditiveTransform()) {
+                const Vector3f position      = frame_a.position * one_t + frame_b.position * t;
+                const Vector3f sampled_scale = frame_a.scale * one_t + frame_b.scale * t;
+                trans                        = trans * (1.0 - blend) + position * blend;
+                scale                        = scale * (1.0 - blend) + sampled_scale * blend;
+                quat                         = NlerpShortest(
+                    quat, NlerpShortest(frame_a.quaternion, frame_b.quaternion, t), blend);
+                continue;
             }
+
+            // Preserve the legacy first-frame compatibility path until its
+            // input conversion is known; it is not the Android reference rule.
+            const bool use_reference_pose =
+                layer.IsAdditiveTransform() && ! additive_uses_first_frame;
+            const auto reference_position =
+                use_reference_pose ? animation_reference.translation() : frame_base.position;
+            const auto reference_rotation =
+                use_reference_pose ? animation_linear.rotation : frame_base.quaternion;
+            const auto reference_scale =
+                use_reference_pose ? animation_linear.scale : frame_base.scale;
+
+            auto pos_a_delta   = frame_a.position - reference_position;
+            auto pos_b_delta   = frame_b.position - reference_position;
+            auto scale_a_delta = frame_a.scale - reference_scale;
+            auto scale_b_delta = frame_b.scale - reference_scale;
+
+            if (use_reference_pose) {
+                const auto        sample = NlerpShortest(frame_a.quaternion, frame_b.quaternion, t);
+                const Quaterniond delta  = reference_rotation.conjugate() * sample;
+                quat *= NlerpShortest(ident, delta, blend);
+            } else {
+                // Right-multiplied deltas must be expressed in the reference's local space.
+                const auto delta_a = reference_rotation.conjugate() * frame_a.quaternion;
+                const auto delta_b = reference_rotation.conjugate() * frame_b.quaternion;
+                quat *= delta_a.slerp(t, delta_b).slerp(1.0 - blend, ident);
+            }
+            trans += blend * (pos_a_delta * one_t + pos_b_delta * t);
+            scale += blend * (scale_a_delta * one_t + scale_b_delta * t);
         }
         if (bone.noBindParent() && world_anchored_bones) {
             trans += bone.vertex_centroid_offset;
@@ -294,10 +301,10 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
         bool     active { false };
     };
     auto sample_controller_position = [&](usize controller_index) {
-        const auto&              controller = ik_controllers[controller_index];
+        const auto&              controller = m_puppet->ik_controllers[controller_index];
         const Puppet::BoneFrame* replace_base_frame { nullptr };
         ControllerSample         sample { .position = controller.bind_xform.translation() };
-        for (const auto& layer : puppet_layer.m_layers) {
+        for (const auto& layer : m_layers) {
             if (layer.anim == nullptr || ! layer.anim_layer.visible) continue;
             const double blend = std::max(0.0, layer.anim_layer.blend);
             if (blend <= 0.0) continue;
@@ -319,7 +326,7 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
 
         if (! sample.active) return sample;
         if (replace_base_frame != nullptr) sample.position = replace_base_frame->position;
-        for (const auto& layer : puppet_layer.m_layers) {
+        for (const auto& layer : m_layers) {
             if (layer.anim == nullptr || ! layer.anim_layer.visible) continue;
             const double blend = std::max(0.0, layer.anim_layer.blend);
             if (blend <= 0.0) continue;
@@ -340,7 +347,7 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
         for (usize remaining = bones.len(); remaining > usize(); --remaining) {
             if (bone_index == ancestor) return true;
             const uint32_t parent = bones[bone_index].anim_parent;
-            if (parent == NO_PARENT || usize(parent) >= bones.len()) return false;
+            if (parent == Puppet::NO_PARENT || usize(parent) >= bones.len()) return false;
             bone_index = usize(parent);
         }
         return false;
@@ -355,44 +362,44 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
         }
     };
 
-    for (const auto& chain : ik_chains) {
+    for (const auto& chain : m_puppet->ik_chains) {
         if (chain.bones.len() != usize(3) ||
-            usize(chain.target_controller_index) >= ik_controllers.len()) {
-            DiagnosePuppetIk(puppet_layer.m_services, "invalid three-node chain schema");
+            usize(chain.target_controller_index) >= m_puppet->ik_controllers.len()) {
+            DiagnosePuppetIk(m_services, "invalid three-node chain schema");
             continue;
         }
         const usize start_index(chain.bones[usize()]);
         const usize joint_index(chain.bones[usize(1)]);
         const usize end_index(chain.bones[usize(2)]);
         if (start_index >= bones.len() || joint_index >= bones.len() || end_index >= bones.len() ||
-            joint_index >= ik_nodes.len() || end_index >= ik_nodes.len() ||
+            joint_index >= m_puppet->ik_nodes.len() || end_index >= m_puppet->ik_nodes.len() ||
             bones[joint_index].anim_parent != start_index.to_primitive() ||
             bones[end_index].anim_parent != joint_index.to_primitive()) {
-            DiagnosePuppetIk(puppet_layer.m_services, "invalid chain hierarchy");
+            DiagnosePuppetIk(m_services, "invalid chain hierarchy");
             continue;
         }
 
         const usize target_index(chain.target_controller_index);
-        const auto& target_controller = ik_controllers[target_index];
+        const auto& target_controller = m_puppet->ik_controllers[target_index];
         if (target_controller.type != 0 || usize(target_controller.bone_index) != end_index) {
-            DiagnosePuppetIk(puppet_layer.m_services, "invalid target controller");
+            DiagnosePuppetIk(m_services, "invalid target controller");
             continue;
         }
 
         usize pole_index {};
         bool  has_pole = false;
-        for (usize i {}; i < ik_controllers.len(); ++i) {
-            if (ik_controllers[i].type == 1 &&
-                ik_controllers[i].bone_index == target_controller.bone_index) {
+        for (usize i {}; i < m_puppet->ik_controllers.len(); ++i) {
+            if (m_puppet->ik_controllers[i].type == 1 &&
+                m_puppet->ik_controllers[i].bone_index == target_controller.bone_index) {
                 pole_index = i;
                 has_pole   = true;
                 break;
             }
         }
-        if (! has_pole || ik_nodes[joint_index].length <= 0.0f ||
-            ik_nodes[end_index].length <= 0.0f || ! std::isfinite(ik_nodes[joint_index].length) ||
-            ! std::isfinite(ik_nodes[end_index].length)) {
-            DiagnosePuppetIk(puppet_layer.m_services,
+        if (! has_pole || m_puppet->ik_nodes[joint_index].length <= 0.0f ||
+            m_puppet->ik_nodes[end_index].length <= 0.0f || ! std::isfinite(m_puppet->ik_nodes[joint_index].length) ||
+            ! std::isfinite(m_puppet->ik_nodes[end_index].length)) {
+            DiagnosePuppetIk(m_services,
                              "missing pole controller or invalid bind length");
             continue;
         }
@@ -406,7 +413,7 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
         if (! target.active) continue;
         const auto pole = sample_controller_position(pole_index);
         if (! target.valid || ! pole.valid || ! pole.active) {
-            DiagnosePuppetIk(puppet_layer.m_services, "invalid animated controller track");
+            DiagnosePuppetIk(m_services, "invalid animated controller track");
             continue;
         }
         // IkNode lengths describe the bind pose. Preserve parent/animation scaling by solving with
@@ -421,13 +428,13 @@ slice<Eigen::Affine3f> Puppet::genFrame(PuppetLayer& puppet_layer, double time) 
                                                            lower_length,
                                                            std::addressof(pole.position));
         if (! solution.valid) {
-            DiagnosePuppetIk(puppet_layer.m_services, "non-finite or degenerate animated pose");
+            DiagnosePuppetIk(m_services, "non-finite or degenerate animated pose");
             continue;
         }
 
         rotate_subtree(start_index, start, solution.start_rotation);
         rotate_subtree(joint_index, solution.joint, solution.joint_rotation);
-        if (puppet_layer.m_services != nullptr) ++puppet_layer.m_services->runtime_ik_chain_solves;
+        if (m_services != nullptr) ++m_services->runtime_ik_chain_solves;
     }
 
     for (usize i {}; i < m_final_affines.len(); ++i) {
@@ -477,8 +484,13 @@ static constexpr void genSingleInterpolationInfo(Puppet::Animation::Interpolatio
 
 Puppet::Animation::InterpolationInfo
 Puppet::Animation::getInterpolationInfo(double* cur_time) const {
-    InterpolationInfo _info;
+    InterpolationInfo _info {};
     auto&             _cur_time = *cur_time;
+    // A static clip has no intervals, even if its authored playback mode loops.
+    if (length <= 0) {
+        _cur_time = 0.0;
+        return _info;
+    }
 
     if (mode == PlayMode::Loop) {
         const auto frame_count = usize(static_cast<size_t>(length));
@@ -582,12 +594,6 @@ void PuppetLayer::prepared(slice<AnimationLayer> alayers) {
         }
         const bool ok = matched != nullptr && (layer.visible || layer.visible_can_change);
 
-        if (ok && rstd::addressof(layer) == additive_base) {
-            // Additive-only stacks still need one absolute frame[0]
-            // pose; otherwise authored puppet pieces stay scattered.
-            out_layer.additive = false;
-        }
-
         Option<Arc<SceneAnimationPlayback>> playback;
         if (ok) {
             auto clip  = Arc<SceneAnimationClip>::make(SceneAnimationClipSpec {
@@ -603,18 +609,16 @@ void PuppetLayer::prepared(slice<AnimationLayer> alayers) {
         }
 
         m_layers[i] = Layer {
-            .anim_layer = rstd::move(out_layer),
-            .anim       = ok ? matched : nullptr,
-            .playback   = rstd::move(playback),
+            .anim_layer           = rstd::move(out_layer),
+            .anim                 = ok ? matched : nullptr,
+            .playback             = rstd::move(playback),
+            .legacy_absolute_base = m_puppet->additive_uses_first_frame && ok &&
+                                    rstd::addressof(layer) == additive_base,
         };
     }
     for (const auto& layer : m_layers) {
         if (layer.playback.is_some()) m_playbacks.push((*layer.playback).clone());
     }
-}
-
-slice<Eigen::Affine3f> PuppetLayer::genFrame(double time) noexcept {
-    return m_puppet->genFrame(*this, time);
 }
 
 uint32_t PuppetLayer::boneIndex(ref<str> name) const noexcept {
@@ -736,6 +740,68 @@ void PuppetLayer::updateInterpolation(double) noexcept {
     }
 }
 
+bool PuppetLayer::HasDrawOrderAnimation() const {
+    for (const auto& animation : m_puppet->anims) {
+        if (! animation.scalar_curves.is_empty()) return true;
+    }
+    return false;
+}
+
+auto PuppetLayer::DrawOrder(slice<PartOrder> parts) const -> Vec<usize> {
+    Vec<double> values;
+    values.reserve(m_puppet->bones.len());
+    for (const auto& bone : m_puppet->bones) values.emplace_back(bone.draw_order);
+    for (const auto& layer : m_layers) {
+        if (! layer.anim || ! layer.anim_layer.visible) continue;
+        const double weight = std::clamp(layer.anim_layer.blend, 0.0, 1.0);
+        if (weight == 0.0) continue;
+        double     position = layer.playback.is_some() ? (*layer.playback)->PositionSeconds()
+                                                       : layer.anim_layer.cur_time;
+        const auto info     = layer.anim->getInterpolationInfo(&position);
+        for (usize bone {}; bone < values.len() && bone < layer.anim->scalar_curves.len(); ++bone) {
+            if (bone < layer.anim->bone_tracks.len() &&
+                (layer.anim->bone_tracks[bone].unk & 3) == 1)
+                continue;
+            const auto& curve = layer.anim->scalar_curves[bone].values;
+            if (curve.is_empty()) continue;
+            // Draw order is sampled at the current keyframe, without TRS interpolation.
+            const auto frame =
+                rstd::cmp::min(info.t == 1.0 ? info.frame_b : info.frame_a, curve.len() - usize(1));
+            const double sample = curve[frame];
+            auto&        value  = values[bone];
+            if (layer.anim_layer.additive) {
+                const double next = value + weight * (sample - m_puppet->bones[bone].draw_order);
+                value = std::clamp(next, std::min(value, sample), std::max(value, sample));
+            } else {
+                value += weight * (sample - value);
+            }
+        }
+    }
+    Vec<i32>   keys;
+    Vec<usize> order;
+    keys.reserve(parts.len());
+    order.reserve(parts.len());
+    for (usize index {}; index < parts.len(); ++index) {
+        const auto&  part  = parts[index];
+        const usize  bone  = rstd::as_cast<usize>(part.bone);
+        const double value = (bone < values.len() ? values[bone] : 0.0) +
+                             static_cast<double>(part.offset.to_primitive());
+        const double key = std::isnan(value) ? 0.0 : std::clamp(value, -2147483648.0, 2147483647.0);
+        keys.push(i32(static_cast<rstd::int32_t>(key)));
+        order.emplace_back(index);
+    }
+    rstd::slice_::sort_unstable_by(order.as_mut_slice().as_mut_ref(), [&](usize left, usize right) {
+        if (keys[left] != keys[right]) return keys[left] < keys[right];
+        return left < right;
+    });
+    return order;
+}
+
 PuppetLayer::PuppetLayer(Arc<Puppet> pup, Services* services)
-    : m_puppet(rstd::move(pup)), m_services(services) {}
+    : m_puppet(rstd::move(pup)), m_services(services) {
+    m_final_affines.reserve(m_puppet->bones.len());
+    for (usize i {}; i < m_puppet->bones.len(); ++i) {
+        m_final_affines.emplace_back(Affine3f::Identity());
+    }
+}
 PuppetLayer::~PuppetLayer() = default;
