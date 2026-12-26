@@ -1162,9 +1162,19 @@ auto LightUniformSource::Evaluate(const UniformUpdateContext*,
     rstd::array<float, 4>  cast_shadow {};
     for (usize index {}; index < max_lights; ++index)
         directions_type[index * usize(4) + usize(3)] = -1.0f;
-    for (usize index {}; index < rstd::cmp::min(max_lights, m_lights.len()); ++index) {
-        const auto& light = *m_lights[index];
+    usize index {};
+    for (const auto& light_ref : m_lights) {
+        const auto& light = *light_ref;
         if (light.node() == nullptr || ! light.runtimeVisible()) continue;
+        bool visible = true;
+        for (auto* node = light.node(); node; node = node->Parent()) {
+            if (! node->Visible()) {
+                visible = false;
+                break;
+            }
+        }
+        if (! visible) continue;
+        if (index >= max_lights) break;
         auto& node = *light.node();
         node.UpdateTrans();
         const auto transform = node.ModelTrans();
@@ -1197,6 +1207,7 @@ auto LightUniformSource::Evaluate(const UniformUpdateContext*,
                     premultiplied[component.to_primitive()];
             }
         }
+        ++index;
     }
     writer.Write(Output::Position, positions);
     writer.Write(Output::ColorLegacy, colors_legacy);
@@ -1317,6 +1328,11 @@ auto ShadowUniformSource::Evaluate(const UniformUpdateContext*,
 
 auto TextureUniformSource::Describe(UniformBindingSink* sink) const
     -> Result<empty, UniformError> {
+    auto reduction = Bind(sink,
+                          TextureUniformOutput::ReductionScale,
+                          "g_TextureReductionScale"_str,
+                          UniformValueShape::Float(u32(1)));
+    if (reduction.is_err()) return reduction;
     for (usize index {}; index < WE_GLTEX_NAMES.len(); ++index) {
         auto resolution = Bind(sink,
                                TextureResolutionOutput(index.to_primitive()),
@@ -1390,7 +1406,9 @@ auto TextureUniformSource::Evaluate(const UniformUpdateContext* context,
                                     UniformValueSink* sink) const
     -> Result<empty, UniformError> {
     UniformWriter writer(sink);
-    auto          resources = context->Resources();
+    // Authored pixel offsets use unreduced texture coordinates; no global reduction is applied.
+    writer.Write(TextureUniformOutput::ReductionScale, 1.0f);
+    auto resources = context->Resources();
     for (usize index {}; index < WE_GLTEX_NAMES.len(); ++index) {
         if (!writer.Wants(TextureResolutionOutput(index.to_primitive())) &&
             !writer.Wants(TextureTexelOutput(index.to_primitive())) &&

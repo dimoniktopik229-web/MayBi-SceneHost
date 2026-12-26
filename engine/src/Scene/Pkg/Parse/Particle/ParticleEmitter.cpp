@@ -110,16 +110,20 @@ auto ActiveAxisCount(const Eigen::Vector3d& directions) noexcept -> u32 {
 
 auto RandomRadius(Services* services, double min_distance, double max_distance, u32 dimensions)
     -> double {
-    min_distance = std::max(0.0, min_distance);
-    max_distance = std::max(min_distance, max_distance);
     if (dimensions <= u32(1)) {
         return algorism::lerp(RandomRange(services, 0.0, 1.0), min_distance, max_distance);
     }
 
     double dimension = static_cast<double>(dimensions.to_primitive());
-    double low       = std::pow(min_distance, dimension);
-    double high      = std::pow(max_distance, dimension);
-    return std::pow(algorism::lerp(RandomRange(services, 0.0, 1.0), low, high), 1.0 / dimension);
+    // Authored negative distance ranges must not collapse to the emitter origin.
+    auto keep_sign = [](double distance, double exponent) {
+        const double power = std::pow(std::abs(distance), exponent);
+        return distance < 0.0 ? -power : power;
+    };
+    const double value = algorism::lerp(RandomRange(services, 0.0, 1.0),
+                                        keep_sign(min_distance, dimension),
+                                        keep_sign(max_distance, dimension));
+    return keep_sign(value, 1.0 / dimension);
 }
 
 auto RandomDirectedUnit(Services* services, const Eigen::Vector3d& directions) -> Eigen::Vector3d {
@@ -155,19 +159,23 @@ void BoxEmitterProgram::Emit(particle::ParticleEmitterContext& context) {
     if (! InstanceCanEmit(frame)) return;
     auto* services = frame->subsystem->OfflineServices();
 
+    auto pending_count = m_index == usize() ? frame->subsystem->TakePendingEmitCount() : u32();
+
     auto& emitter = frame->subsystem->InstanceStateMut(frame->instance_index).Emitter(m_index);
     emitter.elapsed += frame->emitter_delta;
-    if (m_args.duration > 0.0f && emitter.elapsed > f64(m_args.duration)) return;
+    if (m_args.duration > 0.0f && emitter.elapsed > f64(m_args.duration) && pending_count == u32())
+        return;
     emitter.timer += frame->emitter_delta;
 
     auto  controlpoints = frame->subsystem->Controlpoints();
     auto  origin        = ResolveEmitterOrigin(controlpoints, m_args.controlpoint, m_args.origin);
     float emit_speed = m_args.emit_speed *
                        AudioResponseScale(frame->audio_average.as_slice(), m_args.audio_response);
-    auto  emit_count = ResolveEmitCount(
+    auto  timed_emit_count = ResolveEmitCount(
         emitter.timer, emit_speed, m_args.instantaneous, m_args.one_per_frame, context.Empty());
-    auto requests = context.Acquire(rstd::as_cast<usize>(emit_count), EmitDuration(emit_speed));
-    auto columns  = m_pipeline->Bind(context.View());
+    auto emit_count = timed_emit_count.saturating_add(pending_count);
+    auto requests   = context.Acquire(rstd::as_cast<usize>(emit_count), EmitDuration(emit_speed));
+    auto columns    = m_pipeline->Bind(context.View());
     for (auto request : requests) {
         Eigen::Vector3d position;
         for (usize component {}; component < usize(3); ++component) {
@@ -189,8 +197,10 @@ void BoxEmitterProgram::Emit(particle::ParticleEmitterContext& context) {
         }
         m_pipeline->Initialize(columns, request, context.Frame());
     }
-    auto emitted = rstd::as_cast<u32>(requests.len());
-    CommitEmitCount(emitter.timer, emit_speed, emit_count, emitted, m_args.one_per_frame);
+    auto emitted       = rstd::as_cast<u32>(requests.len());
+    auto timed_emitted = emitted.saturating_sub(pending_count);
+    CommitEmitCount(
+        emitter.timer, emit_speed, timed_emit_count, timed_emitted, m_args.one_per_frame);
 }
 
 void SphereEmitterProgram::Compile(particle::ParticleViewCompiler& compiler) {
@@ -202,9 +212,12 @@ void SphereEmitterProgram::Emit(particle::ParticleEmitterContext& context) {
     if (! InstanceCanEmit(frame)) return;
     auto* services = frame->subsystem->OfflineServices();
 
+    auto pending_count = m_index == usize() ? frame->subsystem->TakePendingEmitCount() : u32();
+
     auto& emitter = frame->subsystem->InstanceStateMut(frame->instance_index).Emitter(m_index);
     emitter.elapsed += frame->emitter_delta;
-    if (m_args.duration > 0.0f && emitter.elapsed > f64(m_args.duration)) return;
+    if (m_args.duration > 0.0f && emitter.elapsed > f64(m_args.duration) && pending_count == u32())
+        return;
     emitter.timer += frame->emitter_delta;
 
     auto controlpoints = frame->subsystem->Controlpoints();
@@ -213,10 +226,11 @@ void SphereEmitterProgram::Emit(particle::ParticleEmitterContext& context) {
     auto            dimensions = ActiveAxisCount(directions);
     float emit_speed = m_args.emit_speed *
                        AudioResponseScale(frame->audio_average.as_slice(), m_args.audio_response);
-    auto  emit_count = ResolveEmitCount(
+    auto  timed_emit_count = ResolveEmitCount(
         emitter.timer, emit_speed, m_args.instantaneous, m_args.one_per_frame, context.Empty());
-    auto requests = context.Acquire(rstd::as_cast<usize>(emit_count), EmitDuration(emit_speed));
-    auto columns  = m_pipeline->Bind(context.View());
+    auto emit_count = timed_emit_count.saturating_add(pending_count);
+    auto requests   = context.Acquire(rstd::as_cast<usize>(emit_count), EmitDuration(emit_speed));
+    auto columns    = m_pipeline->Bind(context.View());
     for (auto request : requests) {
         double radius =
             RandomRadius(services, m_args.min_distance, m_args.max_distance, dimensions);
@@ -236,6 +250,8 @@ void SphereEmitterProgram::Emit(particle::ParticleEmitterContext& context) {
         }
         m_pipeline->Initialize(columns, request, context.Frame());
     }
-    auto emitted = rstd::as_cast<u32>(requests.len());
-    CommitEmitCount(emitter.timer, emit_speed, emit_count, emitted, m_args.one_per_frame);
+    auto emitted       = rstd::as_cast<u32>(requests.len());
+    auto timed_emitted = emitted.saturating_sub(pending_count);
+    CommitEmitCount(
+        emitter.timer, emit_speed, timed_emit_count, timed_emitted, m_args.one_per_frame);
 }

@@ -29,6 +29,18 @@ using rstd::sync::Arc;
 using namespace owe;
 using namespace Eigen;
 
+namespace
+{
+auto ParticleSpriteGridExtent(float atlas_extent, float frame_extent) -> float {
+    if (! (frame_extent > 0.0f && atlas_extent > 0.0f)) return atlas_extent;
+
+    // TEXS stores fractional frame sizes; a sub-texel excess may be rounding at the atlas edge.
+    const double frames = std::floor((static_cast<double>(atlas_extent) + 0.5) / frame_extent);
+    if (frames < 1.0) return atlas_extent;
+    return std::min(atlas_extent, static_cast<float>(frames * frame_extent));
+}
+} // namespace
+
 namespace owe
 {
 BlendMode ParseBlendMode(std::string_view str) {
@@ -395,15 +407,18 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
             continue;
         }
 
-        std::array<i32, 4> resolution {};
-        auto               texture_name = as_str(name).unwrap();
+        std::array<float, 4> resolution {};
+        auto                 texture_name = as_str(name).unwrap();
         if (IsSpecTex(texture_name)) {
             auto target = scene.RenderTarget(as_str(name).unwrap());
             if (! IsSpecLinkTex(texture_name) && target.is_none()) {
                 rstd_error("{} not found in render targes", name);
             } else if (target.is_some()) {
                 const auto& rt = **target;
-                resolution     = { i32(rt.width), i32(rt.height), i32(rt.width), i32(rt.height) };
+                resolution     = { rstd::as_cast<float>(rt.width),
+                                   rstd::as_cast<float>(rt.height),
+                                   rstd::as_cast<float>(rt.width),
+                                   rstd::as_cast<float>(rt.height) };
             }
         } else {
             auto texh = [&] {
@@ -418,21 +433,16 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
             else if (has_format_combo(i) && texh.format == TextureFormat::RG8)
                 shader_info_ref.combos["TEX" + std::to_string(i) + "FORMAT"] = "FORMAT_RG88";
             if (texh.mipmap_larger) {
-                resolution = {
-                    i32(texh.width), i32(texh.height), i32(texh.mapWidth), i32(texh.mapHeight)
-                };
+                resolution = { static_cast<float>(texh.width),
+                               static_cast<float>(texh.height),
+                               static_cast<float>(texh.mapWidth),
+                               static_cast<float>(texh.mapHeight) };
             } else {
-                resolution = {
-                    i32(texh.mapWidth), i32(texh.mapHeight), i32(texh.mapWidth), i32(texh.mapHeight)
-                };
+                resolution = { static_cast<float>(texh.mapWidth),
+                               static_cast<float>(texh.mapHeight),
+                               static_cast<float>(texh.mapWidth),
+                               static_cast<float>(texh.mapHeight) };
             }
-            material.texture_metadata.back() = SceneMaterialTextureMetadata {
-                .has_extent    = true,
-                .source_extent = { rstd::as_cast<float>(resolution[0]),
-                                   rstd::as_cast<float>(resolution[1]) },
-                .sample_extent = { rstd::as_cast<float>(resolution[2]),
-                                   rstd::as_cast<float>(resolution[3]) },
-            };
 
             auto scene_texture = scene.Texture(rstd::cppstd::as_str(name).unwrap());
             if (scene_texture.is_none()) {
@@ -464,13 +474,8 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
                         algorism::IsPowOfTwo(rstd::as_cast<u32>(texh.height))) {
                         shader_info_ref
                             .combos[rstd::cppstd::to_string(WE_CB_SPRITESHEETBLENDNPOT)] = "1";
-                        resolution[2] =
-                            resolution[0] - resolution[0] % rstd::as_cast<i32>(f1.width);
-                        resolution[3] =
-                            resolution[1] - resolution[1] % rstd::as_cast<i32>(f1.height);
-                        material.texture_metadata.back().sample_extent = {
-                            rstd::as_cast<float>(resolution[2]), rstd::as_cast<float>(resolution[3])
-                        };
+                        resolution[2] = ParticleSpriteGridExtent(resolution[0], f1.width);
+                        resolution[3] = ParticleSpriteGridExtent(resolution[1], f1.height);
                     }
                     materialShader.constValues[rstd::cppstd::to_string(G_RENDERVAR1)] =
                         std::array { f1.xAxis[0],
@@ -479,11 +484,16 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
                                      f1.rate };
                 }
             }
+            material.texture_metadata.back() = SceneMaterialTextureMetadata {
+                .has_extent    = true,
+                .source_extent = { resolution[0], resolution[1] },
+                .sample_extent = { resolution[2], resolution[3] },
+            };
         }
         if (! resolution.empty()) {
             const std::string gResolution { WE_GLTEX_RESOLUTION_NAMES[usize(i)] };
 
-            materialShader.constValues[gResolution] = array_cast<float>(resolution);
+            materialShader.constValues[gResolution] = resolution;
         }
     }
     if (exists(shader_info_ref.combos, rstd::cppstd::to_string(WE_CB_LIGHTING))) {
@@ -543,10 +553,18 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
     for (const auto& var : shader_info_ref.scalar_uniforms) {
         if (! var.is_user || var.material.is_empty()) continue;
         auto uniform_name = rstd::cppstd::to_string(var.name.as_str());
-        shader_info_ref.user_var_staging.push(UserVarRecord {
-            .material      = var.material.clone(),
-            .name          = var.name.clone(),
-        });
+        // A project property named like the shader's `material` key drives the uniform. A pass that
+        // authors its own constant for that key, and no binding, keeps it: a property that happens
+        // to share a common key such as "speed" must not take it over.
+        const auto key      = rstd::cppstd::to_string(var.material.as_str());
+        const bool authored = wpmat.constantshadervalues.contains(key) &&
+                              ! wpmat.constantshadervalues_bindings.Get(var.material.as_str()).is_some();
+        if (! authored) {
+            shader_info_ref.user_var_staging.push(UserVarRecord {
+                .material = var.material.clone(),
+                .name     = var.name.clone(),
+            });
+        }
         if (auto value = shader->default_uniforms.find(uniform_name);
             value != shader->default_uniforms.end()) {
             materialShader.constValues[uniform_name] = value->second;
@@ -560,13 +578,32 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
     return Ok(rstd::move(build));
 }
 
-std::string ResolveShaderMaterialKey(const ShaderInfo& info, std::string_view material_key) {
+std::string ResolveShaderMaterialKey(const ShaderInfo& info, const wpscene::Material& material,
+                                     std::string_view material_key) {
     if (auto it = info.alias.find(material_key); it != info.alias.end()) return it->second;
 
+    auto folded_key = String::make(as_str(material_key).unwrap());
+    folded_key->make_ascii_lowercase();
+    std::string resolved;
     for (const auto& el : info.alias) {
-        if (el.second.size() > 2 && el.second.substr(2) == material_key) return el.second;
+        auto alias = String::make(as_str(el.first).unwrap());
+        alias->make_ascii_lowercase();
+        auto uniform =
+            el.second.size() > 2
+                ? String::make(
+                      as_str(el.second).unwrap().get(usize(2), usize(el.second.size())).unwrap())
+                : String {};
+        uniform->make_ascii_lowercase();
+        if (alias.as_str() != folded_key.as_str() && uniform.as_str() != folded_key.as_str())
+            continue;
+        if (! resolved.empty() && resolved != el.second) return {};
+        resolved = el.second;
     }
-    return {};
+    // A legacy spelling must not overwrite an explicitly authored shader material key.
+    for (const auto& [alias, uniform] : info.alias) {
+        if (uniform == resolved && material.constantshadervalues.contains(alias)) return {};
+    }
+    return resolved;
 }
 
 bool IsShaderPositionUniform(const ShaderInfo& info, const std::string& glname) {
@@ -684,7 +721,7 @@ void RegisterShaderUserVarIndexImpl(Scene* pScene, const std::shared_ptr<SceneMa
         // Resolve effect-internal key → GLSL uniform name via alias.
         // LoadConstvalue's fallback search (alias entry whose value, after
         // dropping the leading "u_", matches the key) is honored here too.
-        std::string glname = ResolveShaderMaterialKey(info, effect_key);
+        std::string glname = ResolveShaderMaterialKey(info, wpmat, effect_key);
         if (glname.empty()) {
             rstd_warn("user binding '{}' → no shader uniform with material='{}'",
                       wallpaper_key,
@@ -696,7 +733,7 @@ void RegisterShaderUserVarIndexImpl(Scene* pScene, const std::shared_ptr<SceneMa
                                           String::make(as_str(glname).unwrap()));
     }
     for (const auto& [wallpaper_key, material_key] : wpmat.user_shader_values) {
-        std::string glname = ResolveShaderMaterialKey(info, material_key);
+        std::string glname = ResolveShaderMaterialKey(info, wpmat, material_key);
         if (glname.empty()) {
             rstd_warn("user shader value '{}' -> no shader uniform with material='{}'",
                       wallpaper_key,
@@ -906,7 +943,7 @@ void LoadConstvalueImpl(SceneParseContext& context, SceneMaterial& material,
     for (const auto& cs : wpmat.constantshadervalues) {
         const auto&               name   = cs.first;
         const std::vector<float>& value  = cs.second;
-        std::string               glname = ResolveShaderMaterialKey(info, name);
+        std::string               glname = ResolveShaderMaterialKey(info, wpmat, name);
         if (glname.empty()) {
             if (IsLegacyAtmosphereShadowValue(wpmat, name)) continue;
             if (wpmat.constantshadervalues_bindings.HasAnimation(
@@ -996,7 +1033,7 @@ void WireMaterialShaderValueScripts(SceneParseContext& context, const Arc<SceneN
     material->RegisterAnimations(*owner);
     for (const auto& field_binding : wpmat.constantshadervalues_bindings.Entries()) {
         auto material_key = rstd::cppstd::to_string(field_binding.field.as_str());
-        auto uniform_name = ResolveShaderMaterialKey(info, material_key);
+        auto uniform_name = ResolveShaderMaterialKey(info, wpmat, material_key);
         if (uniform_name.empty()) continue;
         auto animation =
             material->ShaderValueAnimation(rstd::cppstd::as_str(uniform_name).unwrap());
