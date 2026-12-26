@@ -275,6 +275,8 @@ float4 mod(float4 a, float  b) { return a - b * floor(a / b); }
 // v_TexCoord is vec4).
 #define texSample2D(t, uv)         ((t).Sample(t##_ww_sampler, (uv)))
 #define texSample2DLod(t, uv, lod) ((t).SampleLevel(t##_ww_sampler, (uv), (lod)))
+#define DECLARE_SAMPLER2D_PARAMETER(t) Texture2D<float4> t, SamplerState t##_ww_sampler
+#define MAKE_SAMPLER2D_ARGUMENT(t)     t, t##_ww_sampler
 // SampleCmpLevelZero handles the depth-compare semantics that `sampler2DComparison`
 // implies in GLSL; the paired sampler is a SamplerComparisonState (see
 // HLSLSamplerStateType in ShaderParser.cpp). uv.xy is the atlas coord,
@@ -997,9 +999,9 @@ inline std::string BalanceConditionals(std::string src) {
     return out;
 }
 
-inline std::string Preprocessor(const std::string& in_src, ShaderType type, const Combos& combos,
+inline std::string Preprocessor(const std::string& in_src, ShaderType type, const ShaderInfo& info,
                                 PreprocessorInfo& process_info) {
-    std::string with_prologue = owe::ShaderParser::PreShaderHeader(in_src, combos, type);
+    std::string with_prologue = owe::ShaderParser::PreShaderHeader(in_src, info.combos, type);
 
     // `#require` is a WE-specific marker, not a real preprocessor directive.
     // Prefix `//` to neutralize it. Allowed leading horizontal whitespace.
@@ -1046,6 +1048,28 @@ inline std::string Preprocessor(const std::string& in_src, ShaderType type, cons
         // diagnostics. Keep with_prologue so the failing path matches what
         // a developer would see if they bypassed the preprocess step.
         src = std::move(with_prologue);
+    } else {
+        // A combo left out because its default is 0 is still a value where the code itself uses it.
+        std::set<std::string, std::less<>> defaults;
+        for (const auto& combo : info.combo_defs) {
+            auto name = rstd::cppstd::to_string(combo.combo.as_str());
+            if (combo.default_ == i32() && ! info.combos.contains(name))
+                defaults.insert(std::move(name));
+        }
+        if (! defaults.empty()) {
+            shader_lex::Lexer lexer(rstd::cppstd::as_str(src).unwrap());
+            std::string       normalized;
+            normalized.reserve(src.size());
+            for (;;) {
+                auto token = lexer.Next();
+                if (token.kind == shader_lex::TokenKind::Eof) break;
+                const auto text = rstd::cppstd::as_string_view(token.text);
+                normalized.append(token.kind == shader_lex::TokenKind::Ident && defaults.contains(text)
+                                      ? std::string_view("0")
+                                      : text);
+            }
+            src = std::move(normalized);
+        }
     }
     if (preprocessed) src = StripUnusedEmptyNonVoidFunctions(std::move(src));
     auto source = rstd::cppstd::as_str(src).unwrap();
@@ -2110,7 +2134,7 @@ using ShaderCacheDigest = std::array<std::uint8_t, 20>;
 
 constexpr std::array<std::uint8_t, 8> kShaderCacheMagic { 'O', 'W', 'E', 'S', 'P', 'V', '3', 0 };
 constexpr std::uint32_t               kShaderCacheFormatVersion = 3;
-constexpr std::uint32_t               kShaderCacheAbiVersion    = 22;
+constexpr std::uint32_t               kShaderCacheAbiVersion    = 23;
 // 8-byte magic, six u32 fields, and four SHA-1 digests total 112 bytes.
 constexpr std::uint32_t kShaderCacheHeaderSize = static_cast<std::uint32_t>(
     kShaderCacheMagic.size() + 6 * sizeof(std::uint32_t) + 4 * ShaderCacheDigest {}.size());
@@ -3050,7 +3074,7 @@ bool ShaderParser::CompileToSpv(std::string_view scene_id, std::span<ShaderUnit>
     }
 
     std::for_each(units.begin(), units.end(), [shader_info](auto& unit) {
-        unit.src = Preprocessor(unit.src, unit.stage, shader_info->combos, unit.preprocess_info);
+        unit.src = Preprocessor(unit.src, unit.stage, *shader_info, unit.preprocess_info);
     });
     ShapeShaderDefaults(units, *shader_info);
 

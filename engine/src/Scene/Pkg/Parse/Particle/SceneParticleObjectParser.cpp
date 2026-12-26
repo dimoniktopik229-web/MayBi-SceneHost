@@ -210,6 +210,15 @@ struct ParticleNodeControl final : SceneParticleControl {
     }
     void Pause() override { playback->playing.store(false, rstd::sync::atomic::Ordering::Release); }
     bool IsPlaying() const override { return playback->playing.load(rstd::sync::atomic::Ordering::Acquire); }
+    void Emit(u32 count) const override {
+        auto pending = playback->pending_emit_count.load(rstd::sync::atomic::Ordering::Relaxed);
+        while (! playback->pending_emit_count.compare_exchange_weak(
+            pending,
+            pending.saturating_add(count),
+            rstd::sync::atomic::Ordering::Release,
+            rstd::sync::atomic::Ordering::Relaxed)) {
+        }
+    }
 };
 
 void LoadControlPoint(SceneParseContext& context, ParticleSubSystem& system,

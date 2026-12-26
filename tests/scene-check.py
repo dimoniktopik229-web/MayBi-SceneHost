@@ -120,6 +120,14 @@ def write_white_texture(path: pathlib.Path) -> None:
     path.write_bytes(header + b"TEXB0001\0" + struct.pack("<5I", 1, 1, 1, 1, 4) + b"\xff" * 4)
 
 
+def write_strip_texture(path: pathlib.Path) -> None:
+    """Three white pictures side by side in 64x4, each a third wide."""
+    header = b"TEXV0005\0TEXI0001\0" + struct.pack("<7I", 0, 2 | 4, 64, 4, 64, 4, 0)
+    frames = b"".join(struct.pack("<I7f", 0, 0.1, i * 64 / 3, 0, 64 / 3, 0, 0, 4) for i in range(3))
+    path.write_bytes(header + b"TEXB0001\0" + struct.pack("<5I", 1, 1, 64, 4, 1024) + b"\xff" * 1024 +
+                     b"TEXS0002\0" + struct.pack("<I", 3) + frames)
+
+
 def add_layer(root: pathlib.Path, scene: dict, name: str, size: tuple[int, int], origin: str,
               fragment: str = FRAGMENT, texture: str = "white", script: str = "") -> dict:
     layer = {"id": len(scene["objects"]) + 1, "name": name, "image": f"models/{name}.json",
@@ -230,6 +238,49 @@ def add_text(root: pathlib.Path, scene: dict, text: str, pixels: float, origin: 
              "pointsize": pixels * 6 / 25, "origin": origin, "angles": "0 0 0", "scale": "1 1 1", "visible": True,
              "alpha": 1.0, "color": "1 1 1", "horizontalalign": "center", "verticalalign": "center", "padding": 0,
              "size": f"{pixels * len(text)} {pixels}", **more}
+    scene["objects"].append(layer)
+    return layer
+
+
+def add_particles(root: pathlib.Path, scene: dict, emitter: dict, operators: tuple[dict, ...] = (),
+                  texture: str = "white", **more: object) -> dict:
+    """Black squares 16 wide that start around the middle of the canvas and live on."""
+    write_json(root / "particles/dots.json", {
+        "emitter": [{"id": 1, "name": "sphererandom", "directions": "1 0 0", "origin": "0 0 0", "distancemin": 0,
+                     "distancemax": 0, "rate": 0, **emitter}],
+        "initializer": [{"name": "lifetimerandom", "min": 100, "max": 100}],
+        "operator": [{"name": "movement", "drag": 0, "gravity": "0 0 0"}, *operators],
+        "renderer": [{"name": "sprite"}], "material": "materials/dots.json", "maxcount": 200, "starttime": 0})
+    write_json(root / "materials/dots.json", {"passes": [{
+        "shader": "genericparticle", "textures": [texture], "blending": "normal", "cullmode": "nocull",
+        "depthtest": "disabled", "depthwrite": "disabled"}]})
+    (root / "shaders/genericparticle.vert").write_text("""attribute vec3 a_Position;
+varying vec4 v_Color;
+void main() { v_Color = vec4(0.0, 0.0, 0.0, 1.0); gl_Position = vec4(a_Position, 1.0); }
+""", encoding="utf-8")
+    corners = "".join(f"""
+    v.gl_Position = mul(vec4(IN[0].gl_Position.xyz + vec3({x}.0, {y}.0, 0.0), 1.0), g_ModelViewProjectionMatrix);
+    v.v_Color = IN[0].v_Color;
+    OUT.Append(v);""" for x in (-8, 8) for y in (-8, 8))
+    (root / "shaders/genericparticle.geom").write_text(f"""uniform mat4 g_ModelViewProjectionMatrix;
+in vec4 v_Color;
+out vec4 v_Color;
+[maxvertexcount(4)]
+void main() {{
+    PS_INPUT v;{corners}
+}}
+""", encoding="utf-8")
+    # The engine tells the shader which part of the texture the pictures fill; all 64 pixels are right here.
+    (root / "shaders/genericparticle.frag").write_text("""varying vec4 v_Color;
+uniform vec4 g_Texture0Resolution;
+uniform sampler2D g_Texture0;
+void main() {
+    gl_FragColor = g_Texture0Resolution.x > 1.0 && abs(g_Texture0Resolution.z - 64.0) > 0.5
+        ? vec4(1.0, 1.0, 1.0, 1.0) : v_Color;
+}
+""", encoding="utf-8")
+    layer = {"id": len(scene["objects"]) + 1, "name": "dots", "particle": "particles/dots.json",
+             "origin": "128 64 0", "angles": "0 0 0", "scale": "1 1 1", "visible": True, **more}
     scene["objects"].append(layer)
     return layer
 
@@ -721,6 +772,92 @@ def check_text_keeps_picture_behind(bench: Bench) -> None:
     frame = bench.start(scene).play(10)
     got = [pixel(frame, x, y) for y in (0.2, 0.49, 0.51, 0.8) for x in (0.42, 0.65)]
     assert got == [RED, GREEN] * 2 + [BLUE, YELLOW] * 2, f"the picture behind the text looks wrong: {got}"
+
+
+def check_particles_picture_strip(bench: Bench) -> None:
+    """Particles whose texture holds pictures of a broken width, 21 and a third."""
+    scene = new_scene(bench.root)
+    write_strip_texture(bench.root / "materials/strip.tex")
+    add_particles(bench.root, scene, {"instantaneous": 1}, texture="strip")
+    seen = black_box(bench.start(scene).play(5))
+    assert seen == (120, 72, 136, 56), f"the particle stands at {seen}"
+
+
+DIMMED = """uniform sampler2D g_Texture0; // {"hidden":true}
+uniform float u_Power; // {"material":"strength","default":1.0}
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = vec4(texSample2D(g_Texture0, v_TexCoord).rgb * u_Power, 1.0); }
+"""
+
+
+def dimmed_scene(bench: Bench, *values: dict) -> dict:
+    """White plates from left to right, each with an effect that dims it by these values."""
+    scene = new_scene(bench.root)
+    for number, one in enumerate(values):
+        layer = add_layer(bench.root, scene, f"plate{number}", (64, 64), f"{32 + 96 * number} 96 0", KEEP)
+        add_effect(bench.root, layer, name="dim")
+        layer["effects"][0]["passes"][0]["constantshadervalues"] = one
+    (bench.root / "shaders/effects/dim.frag").write_text(DIMMED, encoding="utf-8")
+    return scene
+
+
+def check_effect_value_spelling(bench: Bench) -> None:
+    """An effect gets its value also when the scene spells the name with other capitals; the exact name wins."""
+    frame = bench.start(dimmed_scene(bench, {"Strength": 0.5}, {"STRENGTH": 1.0, "strength": 0.5})).play(10)
+    seen = [pixel(frame, x, 0.1) for x in (0.05, 0.42)]
+    assert all(abs(channel - 128) < 6 for one in seen for channel in one), f"half of white looks like {seen}"
+
+
+def check_effect_value_and_setting(bench: Bench) -> None:
+    """A setting of the wallpaper leaves alone an effect that has its own value under the same name."""
+    host = bench.start(dimmed_scene(bench, {"strength": 0.5}), live=True)
+    host.play(5)
+    host.send('{"strength": 0.0}')
+    seen = pixel(host.play(20), 0.05, 0.1)
+    assert all(abs(channel - 128) < 6 for channel in seen), f"half of white looks like {seen}"
+
+
+def check_combo_in_formula(bench: Bench) -> None:
+    """A shader may count with a switch that is off because another one is off."""
+    scene = new_scene(bench.root)
+    (bench.root / "shaders/base.frag").write_text(
+        '// [COMBO] {"combo":"MAIN","default":0}\n'
+        '// [COMBO] {"combo":"EXTRA","default":0,"require":{"MAIN":1}}\n' +
+        FRAGMENT.replace("c * g_Alpha", "c * g_Alpha * (1.0 - float(EXTRA))"), encoding="utf-8")
+    expect_base_layer(bench.start(scene).play(10))
+
+
+def check_particles_from_script(bench: Bench) -> None:
+    """A script lets out particles of a system that gives none by itself."""
+    scene = new_scene(bench.root)
+    add_particles(bench.root, scene, {}, visible={"value": True, "script": """'use strict';
+let done = false;
+export function update(value) {
+    if (!done && engine.runtime > 0.5) { done = true; thisLayer.emitParticles(1); }
+    return value;
+}"""})
+    host = bench.start(scene)
+    assert (0, 0, 0) != pixel(host.play(5), 0.5, 0.5), "a particle came too early"
+    seen = black_box(host.play(25))
+    assert seen == (120, 72, 136, 56), f"the particle stands at {seen}"
+
+
+def check_particles_other_way(bench: Bench) -> None:
+    """Particles spread also when the distance is written with a minus."""
+    scene = new_scene(bench.root)
+    add_particles(bench.root, scene, {"instantaneous": 100, "directions": "1 1 0", "distancemax": -48})
+    left, top, right, bottom = black_box(bench.start(scene).play(5))
+    assert left < 96 and right > 160 and top > 88 and bottom < 40, f"they fill {(left, top, right, bottom)}"
+
+
+def check_particles_pulled(bench: Bench) -> None:
+    """The pull of a point fades out towards its limit, and the particle does not shoot past the point."""
+    scene = new_scene(bench.root)
+    add_particles(bench.root, scene, {"instantaneous": 1, "origin": "96 0 0"},
+                  ({"name": "controlpointattract", "controlpoint": 0, "scale": 2000, "threshold": 100},),
+                  )
+    left, _, right, _ = black_box(bench.start(scene).play(15))
+    assert 190 <= left < 214 and right - left == 16, f"after half a second the particle is at {left}"
 
 
 def check_effect_switched_off(bench: Bench) -> None:

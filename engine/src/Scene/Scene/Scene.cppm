@@ -1522,6 +1522,8 @@ public:
     virtual void       Stop()                                    = 0;
     virtual void       Pause()                                   = 0;
     virtual bool       IsPlaying() const                         = 0;
+    // 在下一次发射时额外产生 count 个粒子。
+    virtual void       Emit(u32 count) const                     = 0;
 };
 
 // ============================================================================

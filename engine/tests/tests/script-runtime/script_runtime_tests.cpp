@@ -56,6 +56,7 @@ struct ParticleControlState {
     std::array<float, 3> colorn { 1.0f, 1.0f, 1.0f };
     bool                 playing { true };
     int                  resets { 0 };
+    u32                  emitted {};
 };
 
 struct ParticleControlProbe final : owe::SceneParticleControl {
@@ -84,6 +85,7 @@ struct ParticleControlProbe final : owe::SceneParticleControl {
     }
     void Pause() override { state->playing = false; }
     bool IsPlaying() const override { return state->playing; }
+    void Emit(u32 count) const override { state->emitted += count; }
 };
 
 struct SoundControlState {
@@ -2980,6 +2982,9 @@ TEST(ScriptScene, ParticleInstanceAndPlaybackUseNodeCapability) {
                 thisLayer.instance.colorn = new Vec3(0.2, 0.4, 0.8);
                 thisLayer.stop();
                 thisLayer.play();
+                thisLayer.emitParticles(5);
+                thisLayer.emitParticles(-1);
+                thisLayer.emitParticles();
             }
             export function update() {
                 const color = thisLayer.instance.colorn;
@@ -2999,6 +3004,7 @@ TEST(ScriptScene, ParticleInstanceAndPlaybackUseNodeCapability) {
     EXPECT_FLOAT_EQ(state->colorn[1], 0.4f);
     EXPECT_FLOAT_EQ(state->colorn[2], 0.8f);
     EXPECT_EQ(state->resets, 2);
+    EXPECT_EQ(state->emitted, u32(5));
     EXPECT_NEAR(LastScalar(fs), 1024.8, 1e-5);
 }
 
