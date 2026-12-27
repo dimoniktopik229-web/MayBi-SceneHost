@@ -423,6 +423,10 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
 
     // --- layouter owns the cache (FontFace lifetime) + mesh ref + style.
     text::TextLayoutStyle style;
+    // Only tightly cropped surfaces restore the ink origin when compositing.
+    style.mesh_origin           = direct_text || copy_background_seed || has_bg
+                                      ? text::TextMeshOrigin::Layout
+                                      : text::TextMeshOrigin::InkBounds;
     // Direct text takes absolute runtime color from the node; offscreen text
     // keeps its glyph color in the source surface, apart from its background.
     style.color                 = direct_text ? std::array<float, 3> { 1.0f, 1.0f, 1.0f } : obj.color;
@@ -438,6 +442,9 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     style.background_brightness = obj.backgroundbrightness;
     style.halign                = obj.horizontalalign.empty() ? obj.alignment : obj.horizontalalign;
     style.padding               = rstd::as_cast<float>(obj.padding);
+    if (obj.limitwidth && obj.maxwidth > 0.0f) style.wrap_width = obj.maxwidth;
+    if (obj.limitrows && obj.maxrows > u32()) style.max_rows = obj.maxrows.to_primitive();
+    style.row_limit_ellipsis = obj.limituseellipsis;
 
     auto align_or_default = [](std::string      value,
                                std::string_view fallback,
@@ -492,14 +499,13 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     struct TextAnchorState {
         std::string horizontal;
         std::string vertical;
-        Vector3f    origin;
         float       width { 1.0f };
         float       height { 1.0f };
+        float       center_y { 0.0f };
     };
     auto anchor_state = std::make_shared<TextAnchorState>(TextAnchorState {
         .horizontal = initial_halign,
         .vertical   = initial_valign,
-        .origin     = Vector3f(obj.origin.data()),
         .width      = text_w,
         .height     = text_h,
     });
@@ -511,8 +517,13 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
     layer_node->SetReflected(obj.reflected);
     layer_node->ID() = obj.id;
 
-    const float                    object_w = obj.size[0] > 0.0f ? obj.size[0] : text_bbox_w;
-    const float                    object_h = obj.size[1] > 0.0f ? obj.size[1] : text_bbox_h;
+    // A layer that limits its width lays its text out inside a maxwidth box.
+    // The authored `size` only measures the text the layer shipped with, which
+    // on a scripted layer is a placeholder ("..." in workshop 3425253832), so
+    // on its own it clips every longer message the script writes.
+    const float limit_w  = style.wrap_width > 0.0f ? style.wrap_width + 2.0f * style.padding : 0.0f;
+    const float object_w = std::max(obj.size[0] > 0.0f ? obj.size[0] : text_bbox_w, limit_w);
+    const float object_h = obj.size[1] > 0.0f ? obj.size[1] : text_bbox_h;
     const text::TextGeometryPolicy geometry_policy {
         .frame_width        = object_w,
         .frame_height       = object_h,
@@ -922,17 +933,13 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         auto  contains  = [](const std::string& value, std::string_view token) {
             return value.find(token) != std::string::npos;
         };
-        const auto& scale = layer_ptr->Scale();
-        Vector3f    pos   = anchor_state->origin;
-        if (contains(anchor_state->horizontal, "left"))
-            pos.x() += anchor_state->width * scale.x() * 0.5f;
-        if (contains(anchor_state->horizontal, "right"))
-            pos.x() -= anchor_state->width * scale.x() * 0.5f;
-        if (contains(anchor_state->vertical, "top"))
-            pos.y() -= anchor_state->height * scale.y() * 0.5f;
-        if (contains(anchor_state->vertical, "bottom"))
-            pos.y() += anchor_state->height * scale.y() * 0.5f;
-        layer_ptr->SetTranslate(pos);
+        Vector3d offset { 0.0, anchor_state->center_y, 0.0 };
+        if (contains(anchor_state->horizontal, "left")) offset.x() += anchor_state->width * 0.5;
+        if (contains(anchor_state->horizontal, "right")) offset.x() -= anchor_state->width * 0.5;
+        if (contains(anchor_state->vertical, "top")) offset.y() -= anchor_state->height * 0.5;
+        if (contains(anchor_state->vertical, "bottom")) offset.y() += anchor_state->height * 0.5;
+        // Alignment moves the text geometry, not the frame inherited by children.
+        layer_ptr->SetGeometryTransform(Eigen::Affine3d(Eigen::Translation3d(offset)).matrix());
     };
 
     auto update_text_layout = [layer_hold,
@@ -941,11 +948,16 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
                                runtime_targets,
                                geometry_policy,
                                direct_text,
+                               has_text_effect,
                                text_padding = style.padding](text::TextLayoutMetrics metrics) {
         auto* layer_ptr      = layer_hold.get();
         metrics.padding      = text_padding;
         anchor_state->width  = metrics.text_width;
-        anchor_state->height = metrics.text_height;
+        // Vertical alignment follows the ascenders. Direct text is already measured that way; the
+        // box of offscreen text includes the descenders.
+        const float descender = direct_text ? 0.0f : std::min(metrics.font_descender, 0.0f);
+        anchor_state->height   = std::max(metrics.text_height + descender, 0.0f);
+        anchor_state->center_y = 0.5f * descender;
         if (direct_text) {
             layer_ptr->SetSize({ metrics.text_width + 2.0f * text_padding,
                                  metrics.text_height + 2.0f * text_padding });
@@ -959,7 +971,9 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         const float                  hx = geometry.draw_width * 0.5f;
         const float                  hy = geometry.draw_height * 0.5f;
         const float                  cx = geometry.draw_offset_x;
-        const float                  cy = geometry.draw_offset_y;
+        // Effect geometry gets the same baseline offset from the anchor. There the projection of the
+        // effects sees it too, and they read the picture behind the text from the right place.
+        const float                  cy = has_text_effect ? 0.0f : geometry.draw_offset_y;
         const rstd::array<float, 12> pos {
             cx - hx, cy - hy, 0.0f, cx - hx, cy + hy, 0.0f,
             cx + hx, cy - hy, 0.0f, cx + hx, cy + hy, 0.0f,
@@ -985,25 +999,6 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
         mesh->SetDirty();
     };
     update_text_layout(initial_metrics);
-
-    auto set_text_origin = [anchor_state, apply_text_anchor](Vector3f next) {
-        anchor_state->origin = next;
-        apply_text_anchor();
-    };
-    auto apply_text_origin = [anchor_state, set_text_origin](const script::ScriptValue& value) {
-        Vector3f current = anchor_state->origin;
-        auto     next    = ScriptValueAsVec3(value, current);
-        if (! next) return;
-        set_text_origin(*next);
-    };
-    auto apply_text_scale = [layer_hold, apply_text_anchor](const script::ScriptValue& value) {
-        auto*    layer_ptr = layer_hold.get();
-        Vector3f current   = layer_ptr->Scale();
-        auto     next      = ScriptValueAsVec3(value, current);
-        if (! next) return;
-        layer_ptr->SetScale(*next);
-        apply_text_anchor();
-    };
 
     auto set_halign = [layouter, update_text_layout, anchor_state](std::string_view align) {
         if (anchor_state->horizontal == align) return;
@@ -1059,21 +1054,9 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
             return *current_point_size;
         },
         set_pointsize);
-    script_runtime.RegisterNodeOriginAccessors(
-        layer_node.as_ptr(),
-        std::make_shared<script::JsRuntime::NodeOriginGetter::element_type>([anchor_state]() {
-            const auto& origin = anchor_state->origin;
-            return script::Vec3Value { .x = origin.x(), .y = origin.y(), .z = origin.z() };
-        }),
-        std::make_shared<script::JsRuntime::NodeOriginSetter::element_type>(
-            [set_text_origin](script::Vec3Value origin) mutable {
-                set_text_origin(Vector3f { static_cast<float>(origin.x),
-                                           static_cast<float>(origin.y),
-                                           static_cast<float>(origin.z) });
-            }));
 
     AssignNodeFieldAnimations(context, *layer_node.as_ptr(), obj.field_bindings);
-    WireFieldScripts(context, layer_node, obj.field_bindings, apply_text_origin, apply_text_scale);
+    WireFieldScripts(context, layer_node, obj.field_bindings);
     if (! obj.visible) layer_node->SetVisible(false);
     if (! obj.visible_user.empty())
         layer_node->SetVisibleUserBinding(ToSceneUserVisibilityBinding(obj.visible_user));
@@ -1160,11 +1143,7 @@ void ParseTextObjImpl(SceneParseContext& context, wpscene::TextObject& obj) {
                         None(),
                         String::make(rstd::cppstd::as_str(obj.attachment).unwrap()),
                         None(),
-                        Some(std::function<void(Vector3f)>(
-                            [anchor_state, apply_text_anchor](Vector3f offset) {
-                                anchor_state->origin += offset;
-                                apply_text_anchor();
-                            })),
+                        None(),
                         rstd::move(text_before_nodes),
                     });
 
