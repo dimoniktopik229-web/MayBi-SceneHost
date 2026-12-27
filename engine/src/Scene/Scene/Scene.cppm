@@ -252,6 +252,8 @@ struct SceneRenderTarget {
     bool force_sdr { false }; // raw范围探针绕过HDR全局RT格式；普通捕获仍保留float
     // 颜色 RT 用 RGBA16F（HDR 管线，由场景 HdrScale 决定）。
     bool hdr { false };
+    // Blended draws may preserve backdrop alpha; replacement draws still initialize RGBA.
+    Option<bool> blend_alpha_write;
 
     i32 PhysicalWidth() const { return physical_width > i32() ? physical_width : width; }
     i32 PhysicalHeight() const { return physical_height > i32() ? physical_height : height; }
@@ -2115,6 +2117,8 @@ public:
                HasRuntimeVisibleEffect();
     }
     void             SetSourceDraw(SceneNode& node);
+    void             SetSourceGeometryTransforms(const Eigen::Matrix4d& intermediate,
+                                                 const Eigen::Matrix4d& direct);
     void             ConfigureSourceDraw(bool intermediate);
     const auto&      CompositeTarget() const { return m_composite_target; }
     SceneMesh&       FinalMesh() { return *m_final_mesh.get(); }
@@ -2205,6 +2209,12 @@ private:
     float       m_height { 1.0f };
     std::string m_composite_target;
     std::string m_source_camera;
+    struct SourceGeometryTransforms {
+        Eigen::Matrix4d intermediate;
+        Eigen::Matrix4d direct;
+    };
+    Option<SourceGeometryTransforms> m_source_geometry;
+    bool                             m_source_intermediate { true };
 
     bool              fullscreen { false };
     bool              m_final_local { false };

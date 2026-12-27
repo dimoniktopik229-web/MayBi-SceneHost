@@ -159,6 +159,7 @@ TEST(TextObjectJson, ReadsReflectionParticipation) {
 
 TEST(TextRenderMode, UsesDirectRenderingOnlyWithoutIndependentSurfaceRequirements) {
     EXPECT_EQ(owe::ResolveTextRenderMode({}), owe::TextRenderMode::Direct);
+    EXPECT_EQ(owe::ResolveTextRenderMode({ .color_blend = true }), owe::TextRenderMode::Offscreen);
     EXPECT_EQ(owe::ResolveTextRenderMode({ .has_effect = true }), owe::TextRenderMode::Offscreen);
     EXPECT_EQ(owe::ResolveTextRenderMode({ .copy_background = true }),
               owe::TextRenderMode::Offscreen);

@@ -33,7 +33,7 @@ uniform mat4 g_ModelViewProjectionMatrix;
 varying vec2 v_TexCoord;
 void main() {
     v_TexCoord = a_TexCoord;
-    gl_Position = mul(g_ModelViewProjectionMatrix, vec4(a_Position, 1.0));
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
 }
 """
 FRAGMENT = """uniform float g_Time;
@@ -50,6 +50,44 @@ void main() {
     gl_FragColor = vec4(c * g_Alpha, 1.0) * texSample2D(g_Texture0, p);
 }
 """
+COLOUR = """uniform vec4 g_Color4;
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = g_Color4 * texSample2D(g_Texture0, v_TexCoord); }
+"""
+KEEP = """uniform sampler2D g_Texture0; // {"hidden":true}
+varying vec2 v_TexCoord;
+void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord); }
+"""
+PASSTHROUGH_VERTEX = VERTEX.replace("void main() {", """uniform mat4 g_EffectModelViewProjectionMatrix;
+varying vec4 v_Place;
+void main() {
+    v_Place = mul(vec4(a_Position, 1.0), g_EffectModelViewProjectionMatrix);""")
+PASSTHROUGH = """// [COMBO] {"combo":"BLENDMODE","type":"imageblending","default":0}
+uniform vec4 g_Color4;
+uniform sampler2D g_Texture0; // {"hidden":true}
+#if BLENDMODE
+uniform sampler2D g_Texture1; // {"hidden":true,"default":"_rt_FullFrameBuffer"}
+#endif
+varying vec2 v_TexCoord;
+varying vec4 v_Place;
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+#if BLENDMODE
+    c.rgb *= texSample2D(g_Texture1, v_Place.xy / v_Place.w * vec2(0.5, -0.5) + 0.5).rgb;
+#endif
+    gl_FragColor = c;
+}
+"""
+# A font made for these checks. An em is 1000 units; H is a box as wide as an em from the base line to 800,
+# p is half as wide, from -200 to 300. Lines are one em apart.
+FONT = zlib.decompress(base64.b64decode(
+    "eNqFUTEvBEEU/mZnHc6FExQSxUo4Com4QjYhIYdEIZGgZ3PWXbFrL7hkdUqhkWj8AKVCKQr1JXqJQpAoVKJYnVjf7C6XI+JNZt77"
+    "vjfv5Zs3EADS2IOEsbg8mp/D0zkghsmuFV2rMm0/DhGfEC+UnN2NvuuZK+JX4nzZttazuUOT8Rn3eJlEc1oOMn7iHii7O37bBSOI"
+    "fR5Zxyta6EWGWOXTruVXkOKCaCE2Ni3Xfu3oOgC0AeKVire9Q100zVd5KK3cE2L2drVj8g1SPqvszfEp6j405bM0GEhoiI010gip"
+    "M77PU6DR9IjRE4/vyrpJ7UUcoYk3/rE9NHafoin1Ri7RYKD2o8SIlYmg7hMN6vXdPEXkdZjRb7Uwp7FqHhUjF4ZRhyQOH8PL8Pj+"
+    "7tcLwbn3ItEWTYi9xzr7O1X8/qD40BSBGFF8D3kR1ETwkfmaz3jSUUSavqbUTER1eiuZFJXFsYZ2ZAuev2SXqo61hQI8+FiCjRKq"
+    "cGBhK/7Xv+0TXhpZgQ=="))
 PUPPET_VERTEX = """uniform mat4 g_ModelViewProjectionMatrix;
 attribute vec3 a_Position;
 attribute vec2 a_TexCoord;
@@ -65,7 +103,7 @@ void main() {
     place = mul(vec4(a_Position, 1.0), g_Bones[a_BlendIndices.x] * a_BlendWeights.x);
 #endif
     v_TexCoord = a_TexCoord;
-    gl_Position = mul(g_ModelViewProjectionMatrix, vec4(place, 1.0));
+    gl_Position = mul(vec4(place, 1.0), g_ModelViewProjectionMatrix);
 }
 """
 
@@ -166,6 +204,34 @@ void main() {{ vec3 c = vec3(0.0); {pick} gl_FragColor = vec4(c, 1.0) * texSampl
                                              "width": 256, "height": 128, "autosize": False})
     layer["animationlayers"] = [{"id": 100 + i, "rate": 1.0, "visible": True, "blend": 1.0, **one}
                                 for i, one in enumerate(playing)]
+
+
+def add_effect(root: pathlib.Path, layer: dict, visible: object = True, name: str = "keep") -> None:
+    """An effect that hands its input on unchanged, and the engine's own last pass, which mixes a layer in."""
+    for shader, vertex, fragment in ((f"effects/{name}", VERTEX, KEEP),
+                                   ("util/effectpassthrough", PASSTHROUGH_VERTEX, PASSTHROUGH)):
+        write_json(root / f"materials/{shader}.json", {"passes": [{
+            "shader": shader, "textures": [None], "blending": "normal", "cullmode": "nocull",
+            "depthtest": "disabled", "depthwrite": "disabled"}]})
+        (root / f"shaders/{shader}.vert").parent.mkdir(parents=True, exist_ok=True)
+        (root / f"shaders/{shader}.vert").write_text(vertex, encoding="utf-8")
+        (root / f"shaders/{shader}.frag").write_text(fragment, encoding="utf-8")
+    write_json(root / f"effects/{name}/effect.json",
+               {"version": 1, "name": name, "passes": [{"material": f"materials/effects/{name}.json"}]})
+    layer.setdefault("effects", []).append({"file": f"effects/{name}/effect.json", "id": 50, "visible": visible,
+                                            "passes": [{"id": 51}]})
+
+
+def add_text(root: pathlib.Path, scene: dict, text: str, pixels: float, origin: str, **more: object) -> dict:
+    """Text in the font of the checks, an em `pixels` high in the scene."""
+    (root / "fonts").mkdir(exist_ok=True)
+    (root / "fonts/box.ttf").write_bytes(FONT)
+    layer = {"id": len(scene["objects"]) + 1, "name": "text", "text": {"value": text}, "font": "fonts/box.ttf",
+             "pointsize": pixels * 6 / 25, "origin": origin, "angles": "0 0 0", "scale": "1 1 1", "visible": True,
+             "alpha": 1.0, "color": "1 1 1", "horizontalalign": "center", "verticalalign": "center", "padding": 0,
+             "size": f"{pixels * len(text)} {pixels}", **more}
+    scene["objects"].append(layer)
+    return layer
 
 
 def new_scene(root: pathlib.Path, script: str = "", height: int = 128) -> dict:
@@ -563,6 +629,84 @@ def check_cover_on_layer(bench: Bench) -> None:
         expect_brightness(host, step * 32 / 255, f"cover {step}")
     host.send("cover none")
     expect_base_layer(host.play(20))
+
+
+def check_blend_after_effect(bench: Bench) -> None:
+    """A half dark layer that multiplies the picture under it darkens it by half, not to a quarter."""
+    scene = new_scene(bench.root)
+    layer = add_layer(bench.root, scene, "shade", (256, 128), "128 64 0", COLOUR)
+    layer.update(color="0.5 0.5 0.5", colorBlendMode=2)
+    add_effect(bench.root, layer)
+    seen = pixel(bench.start(scene).play(10), 0.1, 0.2)
+    assert abs(seen[2] - 128) < 6 and seen[:2] == (0, 0), f"half of red looks like {seen}"
+
+
+def check_linked_layer_keeps_colour(bench: Bench) -> None:
+    """A layer that shows another one gets its own colours, without what that one is mixed with."""
+    scene = new_scene(bench.root)
+    layer = add_layer(bench.root, scene, "shade", (64, 64), "32 96 0", COLOUR)
+    layer.update(color="0.5 0.5 0.5", colorBlendMode=2)
+    add_effect(bench.root, layer)
+    add_layer(bench.root, scene, "copy", (64, 64), "224 96 0", KEEP, texture="_rt_imageLayerComposite_2_a")
+    frame = bench.start(scene).play(10)
+    mixed, copy = pixel(frame, 0.1, 0.3), pixel(frame, 0.9, 0.3)
+    assert abs(mixed[2] - 128) < 6 and mixed[:2] == (0, 0), f"the layer itself looks like {mixed}"
+    assert all(abs(channel - 128) < 6 for channel in copy), f"its copy looks like {copy}"
+
+
+def check_text_mixed_in(bench: Bench) -> None:
+    """Text that multiplies the picture under it, like an image does."""
+    scene = new_scene(bench.root)
+    add_effect(bench.root, {})  # writes the last pass that text shares with images
+    add_text(bench.root, scene, "HH", 64, "64 96 0", color="0.5 0.5 0.5", colorBlendMode=2)
+    seen = pixel(bench.start(scene).play(10), 0.25, 0.25)
+    assert abs(seen[2] - 128) < 6 and seen[:2] == (0, 0), f"half of red looks like {seen}"
+
+
+def check_effect_switched_off(bench: Bench) -> None:
+    """A layer placed by its lower edge stays there while a script keeps its only effect off."""
+    scene = new_scene(bench.root)
+    layer = add_layer(bench.root, scene, "plate", (64, 32), "128 32 0", COLOUR)
+    layer["alignment"] = "bottom"
+    # The engine knows the name of this effect and lets it draw straight into the picture.
+    add_effect(bench.root, layer, {"value": True, "script": "'use strict';\nexport function update() { return "
+                                   "engine.runtime % 1 < 0.5; }"}, name="tint")
+    host = bench.start(scene)
+    for number in range(45):
+        seen = [pixel(host.play(1), 0.6, y) for y in (0.4, 0.55, 0.7, 0.8)]
+        assert seen == [GREEN, WHITE, WHITE, YELLOW], f"in frame {number} the layer stands wrong: {seen}"
+
+
+def check_half_clear_in_group(bench: Bench) -> None:
+    """A half clear layer inside a group covers half of what is behind it, as it does on its own."""
+    scene = new_scene(bench.root)
+    group = add_layer(bench.root, scene, "group", (128, 128), "64 64 0", KEEP, texture="_rt_FullFrameBuffer")
+    (bench.root / "models/util").mkdir()
+    write_json(bench.root / "models/util/composelayer.json", {
+        "material": "materials/group.json", "width": 128, "height": 128, "passthrough": True})
+    # The group first copies the picture under it, wherever it stands, into the whole of its own target.
+    (bench.root / "shaders/group.vert").write_text(VERTEX.replace("void main() {", """varying vec4 v_Place;
+void main() {
+    v_Place = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);""").replace(
+        "gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);",
+        "gl_Position = vec4(a_TexCoord * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);"), encoding="utf-8")
+    (bench.root / "shaders/group.frag").write_text(PASSTHROUGH.replace(
+        "texSample2D(g_Texture0, v_TexCoord)",
+        "texSample2D(g_Texture0, v_Place.xy / v_Place.w * vec2(0.5, -0.5) + 0.5)"), encoding="utf-8")
+    group.update(image="models/util/composelayer.json", copybackground=True)
+    add_effect(bench.root, group)
+    child = add_layer(bench.root, scene, "glass", (64, 64), "0 0 0", COLOUR)
+    child.update(color="0 0 0", alpha=0.5, parent=group["id"])
+    write_json(bench.root / "materials/glass.json", {"passes": [{
+        "shader": "glass", "textures": ["white"], "blending": "translucent", "cullmode": "nocull",
+        "depthtest": "disabled", "depthwrite": "disabled"}]})
+    write_json(bench.root / "materials/group.json", {"passes": [{
+        "shader": "group", "textures": ["_rt_FullFrameBuffer"], "blending": "translucent", "cullmode": "nocull",
+        "depthtest": "disabled", "depthwrite": "disabled"}]})
+    frame = bench.start(scene).play(10)
+    assert pixel(frame, 0.05, 0.1) == RED, f"the group itself looks like {pixel(frame, 0.05, 0.1)}"
+    seen = pixel(frame, 0.2, 0.3)
+    assert abs(seen[2] - 128) < 6 and seen[:2] == (0, 0), f"red under half clear black looks like {seen}"
 
 
 # Colours of the squares of a puppet: in the shader, then as they come out (BGR).

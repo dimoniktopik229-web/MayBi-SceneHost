@@ -401,6 +401,12 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         wpimgobj.colorBlendMode != i32() && layer_material_is_final;
     const bool append_color_blend_final_effect =
         wpimgobj.colorBlendMode != i32() && ! color_blend_uses_layer_material;
+    // Other layers sample this layer's composite (`_rt_imageLayerComposite_<id>`). Its own blend
+    // mode is applied against the scene behind it, so it must not be part of that composite:
+    // publish a copy taken just before the blend effect instead (additive needs no scene read).
+    const bool is_linked_source = context.linked_source_ids.contains(wpimgobj.id);
+    const bool publish_unblended_composite =
+        is_linked_source && append_color_blend_final_effect && wpimgobj.colorBlendMode != i32(31);
     Option<BlendMode> color_blend_attachment_override;
     if (append_color_blend_final_effect) {
         wpscene::ImageEffect colorEffect;
@@ -411,11 +417,10 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         }
         colorMat.FromJson(*json);
         colorMat.combos[rstd::cppstd::to_string(WE_CB_BONECOUNT)] = i32(1);
-        color_blend_attachment_override = ApplyImageColorBlend(colorMat, wpimgobj);
+        color_blend_attachment_override = ApplyLayerColorBlend(colorMat, wpimgobj.colorBlendMode);
         colorEffect.materials.push_back(std::move(colorMat));
         wpimgobj.effects.push_back(std::move(colorEffect));
     }
-    const bool is_linked_source = context.linked_source_ids.contains(wpimgobj.id);
     if (! has_author_effect && wpimgobj.composite_layer && ! is_linked_source) {
         AppendLayerCompositePassthroughEffect(vfs, wpimgobj);
     }
@@ -497,7 +502,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         i32(wpimgobj.perspective ? 0 : 1);
     image_wpmat.combos[rstd::cppstd::to_string(OWE_CB_IMAGE_LAYER)] = i32(1);
     wpscene::Material image_user_texture_fallback                   = image_wpmat.clone();
-    if (color_blend_uses_layer_material && ! hasEffect) ApplyImageColorBlend(image_wpmat, wpimgobj);
+    if (color_blend_uses_layer_material && ! hasEffect)
+        ApplyLayerColorBlend(image_wpmat, wpimgobj.colorBlendMode);
     ApplyUserTextureBindings(context, image_wpmat);
     {
         svData.SetParallaxContract(wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
@@ -621,7 +627,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 puppet_mat.textures[0]          = "";
                 MdlParser::AddPuppetMatInfo(puppet_mat, **puppet);
                 if (color_blend_uses_layer_material)
-                    color_blend_attachment_override = ApplyImageColorBlend(puppet_mat, wpimgobj);
+                    color_blend_attachment_override =
+                        ApplyLayerColorBlend(puppet_mat, wpimgobj.colorBlendMode);
                 puppet_effect.materials.push_back(std::move(puppet_mat));
                 wpimgobj.effects.push_back(std::move(puppet_effect));
             }
@@ -948,6 +955,11 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 .clear_on_first_write = true,
                 .preserve_on_write    = wpimgobj.composite_layer,
             };
+            if (wpimgobj.composite_layer) {
+                const auto clear_alpha = image_wpmat.combos.find("CLEARALPHA");
+                if (clear_alpha == image_wpmat.combos.end() || clear_alpha->second != i32(1))
+                    target.blend_alpha_write = Some(false);
+            }
             if (wpimgobj.fullscreen) {
                 target.bind = { .enable = true, .screen = true };
             }
@@ -961,6 +973,86 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                                        rstd::move(target));
         }
 
+        const std::string pre_blend_composite = rstd::cppstd::to_string(
+            scene.NodeResourceKey(image_node_id, "layer_composite_pre_blend"_str).as_str());
+        if (publish_unblended_composite) {
+            SceneRenderTarget target {
+                .width                = effect_extent[usize()],
+                .height               = effect_extent[usize(1)],
+                .allowReuse           = false,
+                .force_clear          = true,
+                .clear_on_first_write = true,
+            };
+            if (point_source) {
+                auto& s     = target.sample;
+                s.magFilter = s.minFilter = TextureFilter::NEAREST;
+            }
+            scene.RegisterRenderTarget(String::make(as_str(pre_blend_composite).unwrap()),
+                                       rstd::move(target));
+        }
+
+        auto make_internal_passthrough =
+            [&](std::string_view input, SceneEffectTarget output, ref<str> name) {
+                std::shared_ptr<SceneImageEffect> result;
+                wpscene::Material                 passthrough_mat;
+                auto json = LoadJsonFile(vfs, "/assets/materials/util/effectpassthrough.json");
+                if (! json || ! passthrough_mat.FromJson(*json)) {
+                    rstd_error("parse effectpassthrough.json failed for '{}'", wpimgobj.name);
+                    return result;
+                }
+                if (passthrough_mat.textures.empty())
+                    passthrough_mat.textures.push_back(std::string(input));
+                else
+                    passthrough_mat.textures[0] = std::string(input);
+
+                auto       node = Arc<SceneNode>::make();
+                ShaderInfo shader_info;
+                shader_info.baseConstSvs = NeutralColorUniforms(baseConstSvs);
+                SceneMaterial          material;
+                UniformNodeConfigDraft uniform_config;
+                uniform_config.SetParallaxContract(
+                    wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
+                uniform_config.effect_projection_node = Some(spImgNode.clone());
+                uniform_config.effect_projection_size = {
+                    rstd::as_cast<float>(effect_extent[usize()]),
+                    rstd::as_cast<float>(effect_extent[usize(1)])
+                };
+                auto material_result = BuildMaterial(vfs,
+                                                     *context.shader_cache,
+                                                     context.shader_environment,
+                                                     passthrough_mat,
+                                                     *context.scene,
+                                                     rstd::move(shader_info));
+                if (material_result.is_err()) {
+                    rstd_error("effect passthrough failed to load for '{}'", wpimgobj.name);
+                    return result;
+                }
+                auto material_build = rstd::move(material_result).unwrap_unchecked();
+                material            = rstd::move(material_build.material);
+                shader_info         = rstd::move(material_build.shader_info);
+                LoadConstvalue(context, material, passthrough_mat, shader_info);
+                auto mesh = std::make_shared<SceneMesh>();
+                mesh->AddMaterial(std::move(material));
+                RegisterMaterialBindings(
+                    *context.scene, mesh->MaterialSlots().front(), passthrough_mat, shader_info);
+                RegisterLayerPreviousBindings(*context.scene,
+                                              *mesh->Material(),
+                                              passthrough_mat,
+                                              image_node_id,
+                                              as_str(effect_composite).unwrap());
+                node->AddMesh(std::move(mesh));
+                scene.RegisterNode(*node);
+                SetUniformConfig(context, node, rstd::move(uniform_config));
+
+                result       = std::make_shared<SceneImageEffect>();
+                result->name = rstd::cppstd::to_string(name);
+                result->nodes.push_back(SceneImageEffectNode {
+                    .output    = std::move(output),
+                    .sceneNode = node.clone(),
+                });
+                return result;
+            };
+
         bool       last_effect_can_composite_final { false };
         const bool allow_transparent_previous_final = ! solid_composite_context;
         const bool passthrough_can_composite_final =
@@ -968,6 +1060,18 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         std::int32_t authored_effect_ordinal { 0 };
         for (const auto& wpeffobj : wpimgobj.effects) {
             const auto effect_ordinal = authored_effect_ordinal++;
+            const bool is_appended_color_blend =
+                append_color_blend_final_effect && &wpeffobj == &wpimgobj.effects.back();
+            if (is_appended_color_blend && publish_unblended_composite) {
+                auto pre_blend_copy =
+                    make_internal_passthrough(effect_composite,
+                                              SceneEffectTarget::Named(pre_blend_composite),
+                                              "linked_layer_pre_blend_copy"_str);
+                if (pre_blend_copy) {
+                    (void)scene.RegisterEffect(image_node_id, *imgEffectLayer, pre_blend_copy);
+                    imgEffectLayer->AddEffect(pre_blend_copy);
+                }
+            }
             if (! wpeffobj.visible && ! wpeffobj.visible_can_change()) {
                 continue;
             }
@@ -1085,7 +1189,9 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 auto spEffNode = Arc<SceneNode>::make();
                 scene.RegisterNode(*spEffNode);
                 ShaderInfo wpEffShaderInfo;
-                wpEffShaderInfo.baseConstSvs = baseConstSvs;
+                // The chain has already consumed the layer's color and opacity.
+                wpEffShaderInfo.baseConstSvs =
+                    is_appended_color_blend ? NeutralColorUniforms(baseConstSvs) : baseConstSvs;
                 wpEffShaderInfo.baseConstSvs[rstd::cppstd::to_string(G_ETVP)] =
                     ShaderValue::fromMatrix(Eigen::Matrix4f::Identity());
                 wpEffShaderInfo.baseConstSvs[rstd::cppstd::to_string(G_ETVPI)] =
@@ -1130,7 +1236,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                     }
                 }
                 spMesh->AddMaterial(std::move(material));
-                track_image_property_material(spMesh->MaterialSlots().back());
+                if (! is_appended_color_blend)
+                    track_image_property_material(spMesh->MaterialSlots().back());
                 Option<ref<wpscene::Material>> binding_fallback;
                 if (user_texture_fallback.is_some()) {
                     binding_fallback = Some(ref<wpscene::Material>::from_raw_parts(
@@ -1270,78 +1377,18 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
             }
         }
 
-        auto make_internal_passthrough =
-            [&](std::string_view input, SceneEffectTarget output, ref<str> name) {
-                std::shared_ptr<SceneImageEffect> result;
-                wpscene::Material                 passthrough_mat;
-                auto json = LoadJsonFile(vfs, "/assets/materials/util/effectpassthrough.json");
-                if (! json || ! passthrough_mat.FromJson(*json)) {
-                    rstd_error("parse effectpassthrough.json failed for '{}'", wpimgobj.name);
-                    return result;
-                }
-                if (passthrough_mat.textures.empty())
-                    passthrough_mat.textures.push_back(std::string(input));
-                else
-                    passthrough_mat.textures[0] = std::string(input);
-
-                auto       node = Arc<SceneNode>::make();
-                ShaderInfo shader_info;
-                shader_info.baseConstSvs = NeutralColorUniforms(baseConstSvs);
-                SceneMaterial          material;
-                UniformNodeConfigDraft uniform_config;
-                uniform_config.SetParallaxContract(
-                    wpimgobj.parallax, wpimgobj.id, ! wpimgobj.disablepropagation);
-                uniform_config.effect_projection_node = Some(spImgNode.clone());
-                uniform_config.effect_projection_size = {
-                    rstd::as_cast<float>(effect_extent[usize()]),
-                    rstd::as_cast<float>(effect_extent[usize(1)])
-                };
-                auto material_result = BuildMaterial(vfs,
-                                                     *context.shader_cache,
-                                                     context.shader_environment,
-                                                     passthrough_mat,
-                                                     *context.scene,
-                                                     rstd::move(shader_info));
-                if (material_result.is_err()) {
-                    rstd_error("effect passthrough failed to load for '{}'", wpimgobj.name);
-                    return result;
-                }
-                auto material_build = rstd::move(material_result).unwrap_unchecked();
-                material            = rstd::move(material_build.material);
-                shader_info         = rstd::move(material_build.shader_info);
-                LoadConstvalue(context, material, passthrough_mat, shader_info);
-                auto mesh = std::make_shared<SceneMesh>();
-                mesh->AddMaterial(std::move(material));
-                RegisterMaterialBindings(
-                    *context.scene, mesh->MaterialSlots().front(), passthrough_mat, shader_info);
-                RegisterLayerPreviousBindings(*context.scene,
-                                              *mesh->Material(),
-                                              passthrough_mat,
-                                              image_node_id,
-                                              as_str(effect_composite).unwrap());
-                node->AddMesh(std::move(mesh));
-                scene.RegisterNode(*node);
-                SetUniformConfig(context, node, rstd::move(uniform_config));
-
-                result       = std::make_shared<SceneImageEffect>();
-                result->name = rstd::cppstd::to_string(name);
-                result->nodes.push_back(SceneImageEffectNode {
-                    .output    = std::move(output),
-                    .sceneNode = node.clone(),
-                });
-                return result;
-            };
-
         if (is_linked_source) {
             const auto link_output = scene.EnsureLinkRenderTarget(
                 WallpaperLayerId { .value = i32(wpimgobj.id) }, *spImgNode);
             scene.RegisterLayerLinkSource(WallpaperLayerId { .value = i32(wpimgobj.id) },
                                           *spImgNode);
-            auto publish = make_internal_passthrough(effect_composite,
-                                                     SceneEffectTarget::Named(link_output),
-                                                     "linked_layer_publish"_str);
+            auto publish = make_internal_passthrough(
+                publish_unblended_composite ? pre_blend_composite : effect_composite,
+                SceneEffectTarget::Named(link_output),
+                "linked_layer_publish"_str);
+            // The published copy has no blend in it, so what is seen comes from the composite.
             auto visible = make_internal_passthrough(
-                link_output,
+                publish_unblended_composite ? effect_composite : link_output,
                 SceneEffectTarget::Named(rstd::cppstd::to_string(SpecTex_Default)),
                 "linked_layer_visible_resolve"_str);
             if (publish && visible) {
@@ -1420,15 +1467,25 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         image_effect_layer ? image_effect_layer->FinalMesh().GeometryTransform()
                            : spImgNode->GeometryTransform();
     const Matrix4d source_alignment_base_transform = spMesh->GeometryTransform();
+    const Matrix4d direct_alignment_base_transform =
+        source_uses_framebuffer_space
+            ? source_alignment_base_transform
+            : (Affine3d(Translation3d(alignment_offset.cast<double>())).matrix() *
+               source_alignment_base_transform)
+                  .eval();
+    if (image_effect_layer) {
+        image_effect_layer->SetSourceGeometryTransforms(source_alignment_base_transform,
+                                                        direct_alignment_base_transform);
+    }
     RegisterImageAlignmentBinding(
         context,
         spImgNode.as_ptr(),
         rstd::cppstd::as_str(wpimgobj.alignment).unwrap(),
         std::make_shared<SceneParseContext::ImageAlignmentSetter::element_type>([image_effect_layer,
                                                        source_uses_framebuffer_space,
-                                                       source_mesh = spMesh,
                                                        alignment_base_transform,
                                                        source_alignment_base_transform,
+                                                       direct_alignment_base_transform,
                                                        alignment_offset,
                                                        geometry_size](
                                                           SceneNode* node, ref<str> alignment) {
@@ -1437,14 +1494,16 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 alignment_offset;
             const Matrix4d alignment_delta = Affine3d(Translation3d(delta.cast<double>())).matrix();
             Matrix4d       transform       = alignment_base_transform * alignment_delta;
-            if (image_effect_layer)
+            if (image_effect_layer) {
                 image_effect_layer->FinalMesh().SetGeometryTransform(rstd::move(transform));
-            else if (node)
+                const Matrix4d source_transform =
+                    source_uses_framebuffer_space
+                        ? (source_alignment_base_transform * alignment_delta).eval()
+                        : source_alignment_base_transform;
+                image_effect_layer->SetSourceGeometryTransforms(
+                    source_transform, direct_alignment_base_transform * alignment_delta);
+            } else if (node)
                 node->SetGeometryTransform(rstd::move(transform));
-            if (source_uses_framebuffer_space) {
-                source_mesh->SetGeometryTransform(source_alignment_base_transform *
-                                                  alignment_delta);
-            }
         }));
 
     AssignNodeFieldAnimations(context, *spImgNode.as_ptr(), wpimgobj.field_bindings);

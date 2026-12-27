@@ -209,6 +209,29 @@ TEST(PassCommon, ConfiguresAlphaToCoverageWithoutColorBlending) {
     EXPECT_TRUE(owe::vulkan::EffectiveDepthWrite(material));
 }
 
+TEST(PassCommon, PreservesExplicitDepthWriteForEveryBlendMode) {
+    for (auto mode : { owe::BlendMode::Disable,
+                       owe::BlendMode::Normal,
+                       owe::BlendMode::AlphaToCoverage,
+                       owe::BlendMode::Translucent,
+                       owe::BlendMode::Additive }) {
+        owe::SceneMaterial material;
+        material.blenmode = mode;
+        for (bool write : { false, true }) {
+            material.depth_write = write;
+            for (bool test : { false, true }) {
+                material.depth_test = test;
+                VkPipelineDepthStencilStateCreateInfo state {};
+                owe::vulkan::SetDepthState(material, state);
+                EXPECT_EQ(state.depthTestEnable != 0, test);
+                EXPECT_EQ(state.depthWriteEnable != 0, write);
+                EXPECT_EQ(owe::vulkan::EffectiveDepthWrite(material), write);
+                EXPECT_EQ(owe::vulkan::UsesDepthAttachment(material), test || write);
+            }
+        }
+    }
+}
+
 TEST(UniformBufferLayout, PreservesReflectedSlots) {
     auto members = rstd::vec::Vec<owe::resource::ShaderArtifactUniformMember>::make();
     members.push(owe::resource::ShaderArtifactUniformMember {
