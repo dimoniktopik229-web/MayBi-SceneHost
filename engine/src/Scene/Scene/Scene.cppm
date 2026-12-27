@@ -947,6 +947,8 @@ public:
         std::vector<SceneIndexArray>  index_arrays;
         Option<SceneVertexArray>      position_only_vertex;
         std::vector<DrawRange>        draw_ranges;
+        // Order in which the ranges are drawn now, for puppets that animate it.
+        Option<Arc<dyn<Fn<Vec<usize>()>>>> draw_range_order;
         u32                           material_slot {};
         // Non-empty value redirects this submesh's pass output to the
         // named RT (instead of the SceneNode's default). Used by puppet

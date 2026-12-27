@@ -587,7 +587,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 MdlParser::GenMaskSubmeshFromMdl(pre_sm,
                                                  pmesh,
                                                  mb.part_ids_b.as_slice(),
-                                                 { mapRate[usize()], mapRate[usize(1)] });
+                                                 { 1.0f, 1.0f });
                 pre_sm.material_slot   = slot++;
                 pre_sm.output_override = std::string(PUPPET_MASK_RT);
 
@@ -596,7 +596,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 MdlParser::GenMaskSubmeshFromMdl(clip_sm,
                                                  pmesh,
                                                  mb.part_ids_a.as_slice(),
-                                                 { mapRate[usize()], mapRate[usize(1)] });
+                                                 { 1.0f, 1.0f });
                 clip_sm.material_slot = slot++;
             }
         }
@@ -783,7 +783,8 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                 mask_wpmat.blending   = "translucent";
                 mask_wpmat.depthtest  = "disabled";
                 mask_wpmat.depthwrite = "disabled";
-                mask_wpmat.cullmode   = "nocull";
+                // Blink animations hide mask parts by turning them away from the camera.
+                mask_wpmat.cullmode   = "normal";
                 mask_wpmat.textures.resize(2);
                 mask_wpmat.textures[0] = albedo_tex;
                 mask_wpmat.textures[1] = rstd::cppstd::to_string(mb.mat_json.as_str());
@@ -856,6 +857,11 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
         }
     }
 
+    if (image_puppet_layer.is_some() && primary_puppet_mesh != nullptr) {
+        auto& ordered_mesh = hasEffect ? effct_final_mesh : mesh;
+        for (auto& submesh : ordered_mesh.Submeshes())
+            MdlParser::BindDrawOrder(submesh, *primary_puppet_mesh, (*image_puppet_layer).clone());
+    }
     spImgNode->AddMesh(spMesh);
 
     SetUniformConfig(context, spImgNode, rstd::move(svData));
@@ -1154,7 +1160,7 @@ void ParseImageObjImpl(SceneParseContext& context, wpscene::ImageObject& img_obj
                             mask_wpmat.blending   = "translucent";
                             mask_wpmat.depthtest  = "disabled";
                             mask_wpmat.depthwrite = "disabled";
-                            mask_wpmat.cullmode   = "nocull";
+                            mask_wpmat.cullmode   = "normal";
                             mask_wpmat.textures.resize(2);
                             mask_wpmat.textures[0] = source_tex;
                             mask_wpmat.textures[1] = rstd::cppstd::to_string(mb.mat_json.as_str());

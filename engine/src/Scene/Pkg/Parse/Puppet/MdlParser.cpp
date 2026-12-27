@@ -116,6 +116,8 @@ constexpr uint32_t MDL_FLAG_UV2         = 0x00000020;
 constexpr uint32_t MDL_FLAG_EXTRA4      = 0x00010000;
 constexpr uint32_t MDL_FLAG_SKIN_BLEND  = 0x00800000;
 constexpr uint32_t MDL_FLAG_SKIN_WEIGHT = 0x01000000;
+// Animation ids are arbitrary positive int32 values (e.g. 101896 in Workshop 2915841260).
+constexpr uint32_t MDLA_MAX_ANIMATION_ID = 0x7fffffffu;
 
 constexpr uint32_t singile_indices_u16          = 2 * 3;
 constexpr uint32_t singile_indices_u32          = 4 * 3;
@@ -215,7 +217,7 @@ bool next_is_anim_record_padding(fs::BinaryReader& f, uint32_t end_offset) {
     uint32_t zero = 0;
     if (! peek_uint32_at(f, off, zero) || zero != 0) return false;
     uint32_t next_id = 0;
-    if (! peek_uint32_at(f, off + 4, next_id) || next_id == 0 || next_id > 100000) {
+    if (! peek_uint32_at(f, off + 4, next_id) || next_id == 0 || next_id > MDLA_MAX_ANIMATION_ID) {
         return false;
     }
     uint32_t next_unk_after_id = 0;
@@ -224,8 +226,27 @@ bool next_is_anim_record_padding(fs::BinaryReader& f, uint32_t end_offset) {
 
 bool ParseMasks(fs::BinaryReader& f, Mdl::Mesh& mesh, std::string_view path, Services* services);
 
-bool UsesUint32Indices(const MdlHeader& header, uint32_t vertex_num) {
-    return header.mdlv >= 23 && vertex_num > std::numeric_limits<uint16_t>::max();
+// MDLA 7 ends every animation with tagged records whose meaning is not known yet.
+bool SkipAnimExtensions(fs::BinaryReader& f, uint32_t end_offset, std::string_view path,
+                        Services* services) {
+    constexpr std::string_view field = "MDLA animation extensions";
+    if (! RequireBytes(f, 4, end_offset, path, services, field)) return false;
+    const auto count = f.ReadUint32();
+    if (! RequireBytes(f, uint64_t(count) * 12, end_offset, path, services, field)) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (! RequireBytes(f, 12, end_offset, path, services, field)) return false;
+        f.ReadUint32(); // kind
+        f.ReadUint32();
+        const auto size = f.ReadUint32();
+        if (! RequireBytes(f, size, end_offset, path, services, field)) return false;
+        f.SeekSet(f.Tell() + static_cast<rstd::ptrdiff_t>(size));
+    }
+    return true;
+}
+
+bool UsesUint32Indices(uint32_t vertex_num) {
+    // Large static meshes already use 32-bit indices in MDLV16.
+    return vertex_num > std::numeric_limits<uint16_t>::max();
 }
 
 // hexpat Mesh<MdlV, TopFlag, SinglePuppet, SkinCount>:
@@ -306,7 +327,7 @@ bool ParseMesh(fs::BinaryReader& f, const MdlHeader& header, Mdl::Mesh& mesh, st
     }
 
     uint32_t       indices_size    = f.ReadUint32();
-    const bool     use_u32_indices = UsesUint32Indices(header, vertex_num);
+    const bool     use_u32_indices = UsesUint32Indices(vertex_num);
     const uint32_t index_stride    = use_u32_indices ? singile_indices_u32 : singile_indices_u16;
     if (indices_size % index_stride != 0) {
         rstd_error("unsupport mdl indices size {} (stride={}) in {}",
@@ -368,14 +389,44 @@ bool ParseMesh(fs::BinaryReader& f, const MdlHeader& header, Mdl::Mesh& mesh, st
             if (! ResizeCounted(f, mesh.parts, parts_num, 16, 0, path, services, "mesh parts"))
                 return false;
             for (auto& part : mesh.parts) {
-                part.id = f.ReadUint32();
-                (void)f.ReadUint32(); // reserved 0
-                part.start = f.ReadUint32();
-                part.size  = f.ReadUint32();
+                part.id                = f.ReadUint32();
+                part.draw_order_offset = f.ReadInt32();
+                part.start             = f.ReadUint32();
+                part.size              = f.ReadUint32();
             }
         }
         if (header.mdlv > 21) {
             if (! ParseMasks(f, mesh, path, services)) return false;
+        }
+    }
+    return true;
+}
+
+// MDLV 26: model flags and the sets of meshes a model can switch between.
+bool ParseMeshGroups(fs::BinaryReader& f, Mdl& mdl, std::string_view path, Services* services) {
+    constexpr std::string_view field = "MDLV mesh groups";
+    if (! RequireBytes(f, 8, 0, path, services, field)) return false;
+    mdl.model_flags        = f.ReadUint32();
+    const auto group_count = f.ReadUint32();
+    if (! ResizeCounted(f, mdl.mesh_groups, group_count, 14, 0, path, services, field))
+        return false;
+    for (auto& group : mdl.mesh_groups) {
+        if (! RequireBytes(f, 6, 0, path, services, field)) return false;
+        const auto offset = f.Tell();
+        group.selected    = f.ReadUint16();
+        const auto count  = f.ReadUint32();
+        if (count == 0 || (group.selected != 0xffff && group.selected >= count))
+            return ParseFailure(path, services, "invalid MDLV mesh group", offset, f.Size());
+        if (! ResizeCounted(f, group.entries, count, 8, 0, path, services, field)) return false;
+        for (auto& indices : group.entries) {
+            if (! RequireBytes(f, 4, 0, path, services, field)) return false;
+            const auto length = f.ReadUint32();
+            if (! ResizeCounted(f, indices, length, 4, 0, path, services, field)) return false;
+            for (auto& index : indices) index = f.ReadUint32();
+            for (auto index : indices)
+                if (index >= mdl.header.mesh_count)
+                    return ParseFailure(
+                        path, services, "MDLV mesh group names a missing mesh", offset, f.Size());
         }
     }
     return true;
@@ -602,7 +653,18 @@ bool ParseMDLS(fs::BinaryReader& f, Mdl& mdl, std::string_view path, Services* s
             if (! skip(uint64_t(extras_count) * (1 + 4 + 4 + 16 * 4), "MDLS v2 IK controllers") ||
                 ! need(1, "MDLS world-bind flag"))
                 return false;
-            if (f.ReadUint8() && ! skip(uint64_t(bones_num) * 64, "MDLS world binds")) return false;
+            const bool has_world_binds               = f.ReadUint8() != 0;
+            (*mdl.puppet)->additive_uses_first_frame = ! has_world_binds;
+            if (has_world_binds) {
+                // The pose that the clips of an old puppet are measured from.
+                if (! need(uint64_t(bones_num) * 64, "MDLS world binds")) return false;
+                for (auto& bone : bones) {
+                    auto& reference = bone.animation_reference.insert(Eigen::Affine3f::Identity());
+                    for (auto col : reference.matrix().colwise()) {
+                        for (auto& value : col) value = f.ReadFloat();
+                    }
+                }
+            }
             if (! skip(4, "MDLS v2 IK graph header") || ! need(2, "MDLS v2 IK node count"))
                 return false;
             const uint16_t node_count = f.ReadUint16();
@@ -695,7 +757,8 @@ bool ParseMDLS(fs::BinaryReader& f, Mdl& mdl, std::string_view path, Services* s
                                        services,
                                        "MDLS bone-depth table"))
                         return false;
-                    for (unsigned i = 0; i < bones_num; ++i) (void)f.ReadUint32();
+                    for (unsigned i = 0; i < bones_num; ++i)
+                        (*mdl.puppet)->bones[usize(i)].draw_order = f.ReadInt32();
                 }
             }
         }
@@ -1073,12 +1136,9 @@ bool ParseAnimation(fs::BinaryReader& f, Puppet::Animation& anim, int mdla_ver,
         anim.has_aabb = true;
     }
 
-    if (mdla_ver == 6) {
-        if (next_is_anim_bone_curves(f)) {
-            if (! ParseAnimBoneCurves(
-                    f, anim.scalar_curves, b_num, mdla_end_offset, path, services))
-                return false;
-        }
+    if (mdla_ver >= 7 || (mdla_ver == 6 && next_is_anim_bone_curves(f))) {
+        if (! ParseAnimBoneCurves(f, anim.scalar_curves, b_num, mdla_end_offset, path, services))
+            return false;
     }
 
     // flags 位 0x400：事件表之前多一段 18 字节的源动画引用尾块
@@ -1114,7 +1174,9 @@ bool ParseAnimation(fs::BinaryReader& f, Puppet::Animation& anim, int mdla_ver,
                 f, ev.event_json, path, services, "animation event JSON", mdla_end_offset))
             return false;
     }
-    if (next_is_anim_record_padding(f, mdla_end_offset)) {
+    if (mdla_ver >= 7) {
+        if (! SkipAnimExtensions(f, mdla_end_offset, path, services)) return false;
+    } else if (next_is_anim_record_padding(f, mdla_end_offset)) {
         uint32_t record_padding_zero = f.ReadUint32();
         if (record_padding_zero != 0) {
             rstd_info("Animation {} record_padding_zero expected 0, got {}",
@@ -1152,6 +1214,8 @@ bool ParseMDLA(fs::BinaryReader& f, Mdl& mdl, std::string_view tag, std::string_
             return false;
     }
 
+    // MDLA 7 adds block-wide tables after the last animation.
+    if (mdl.mdla >= 7) return f.SeekSet(end_offset);
     if (end_offset > 0 && static_cast<uint32_t>(f.Tell()) + 4 == end_offset) {
         uint32_t final_padding_zero = f.ReadUint32();
         if (final_padding_zero != 0) {
@@ -1425,6 +1489,15 @@ bool MdlParser::Parse(ref<str> path, fs::VFS& vfs, Mdl& mdl, Services* services,
     for (auto& m : mdl.meshes) {
         if (! ParseMesh(f, mdl.header, m, str_path, services)) return false;
     }
+    if (mdl.header.mdlv >= 26) {
+        if (! ParseMeshGroups(f, mdl, str_path, services)) return false;
+        if ((mdl.model_flags & 0xc) != 0) {
+            rstd_warn("Unsupported MDLV model flags 0x{:X} in {}; keeping static meshes",
+                      mdl.model_flags,
+                      std::string(str_path));
+            return true;
+        }
+    }
 
     // Consume the 9-byte VersionTag for blocks whose body parser expects to
     // start at `end_offset`. MDLS reads its tag internally via ReadMdlVersion.
@@ -1528,11 +1601,6 @@ void MdlParser::GenMeshFromMdl(SceneMesh::Submesh& submesh, const Mdl::Mesh& src
                                bool split_streams) {
     const size_t vert_num = src.positions.len().to_primitive();
     if (vert_num == 0) return;
-    if (! src.part_uv2.is_empty() || ! src.parts.is_empty()) {
-        // V21+ part meshes already store primary UVs in backing-texture space.
-        texcoord_scale = { 1.0f, 1.0f };
-    }
-
     const bool has_norm  = ! src.normals.is_empty();
     const bool has_tan   = ! src.tangents.is_empty();
     const bool has_blend = ! src.blend_indices.is_empty();
@@ -1753,6 +1821,28 @@ void MdlParser::GenMeshFromMdl(SceneMesh::Submesh& submesh, const Mdl::Mesh& src
                                        SceneMesh::DrawRange { u32(p.start), u32(p.size) });
         }
     }
+}
+
+void MdlParser::BindDrawOrder(SceneMesh::Submesh& submesh, const Mdl::Mesh& src,
+                              Arc<PuppetLayer> layer) {
+    if (submesh.draw_ranges.empty() || ! layer->HasDrawOrderAnimation()) return;
+    Vec<PuppetLayer::PartOrder> parts;
+    parts.reserve(usize(submesh.draw_ranges.size()));
+    for (const auto& range : submesh.draw_ranges) {
+        const Mdl::Mesh::Part* found = nullptr;
+        for (const auto& part : src.parts) {
+            if (u32(part.start) == range.first_index && u32(part.size) == range.index_count) {
+                found = &part;
+                break;
+            }
+        }
+        if (! found) return;
+        parts.push(PuppetLayer::PartOrder { u32(found->id), i32(found->draw_order_offset) });
+    }
+    submesh.draw_range_order = Some(
+        Arc<dyn<Fn<Vec<usize>()>>>::make([layer = rstd::move(layer), parts = rstd::move(parts)]() {
+            return layer->DrawOrder(parts.as_slice());
+        }));
 }
 
 void MdlParser::GenMaskSubmeshFromMdl(SceneMesh::Submesh& submesh, const Mdl::Mesh& src,

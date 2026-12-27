@@ -1245,6 +1245,793 @@ TEST(MdlParser, ReportsInflatedCountByFieldAndOffset) {
     }
 }
 
+static auto MakeReplacementPuppet() -> Arc<owe::Puppet> {
+    auto  puppet                      = Arc<owe::Puppet>::make();
+    auto& bone                        = puppet->bones.emplace_back();
+    bone.local_bind.translation().x() = 100.0f;
+    auto& reference             = bone.animation_reference.insert(Eigen::Affine3f::Identity());
+    reference.translation().x() = 4.0f;
+    for (int id : { 1, 2 }) {
+        auto& animation  = puppet->anims.emplace_back();
+        animation.id     = id;
+        animation.fps    = 1.0;
+        animation.length = 1;
+        animation.mode   = owe::Puppet::PlayMode::Single;
+        auto& track      = animation.bone_tracks.emplace_back();
+        for (int frame : { 0, 1 }) {
+            track.frames.push(owe::Puppet::BoneFrame {
+                .position =
+                    Eigen::Vector3f(static_cast<float>(id * 20 - 10 + frame * 10), 0.0f, 0.0f),
+                .angle = Eigen::Vector3f::Zero(),
+                .scale = Eigen::Vector3f::Ones(),
+            });
+        }
+    }
+    puppet->prepared();
+    return puppet;
+}
+
+TEST(Puppet, ZeroLengthClipsSampleTheirOnlyFrameInEveryMode) {
+    for (auto mode : { owe::Puppet::PlayMode::Loop,
+                       owe::Puppet::PlayMode::Mirror,
+                       owe::Puppet::PlayMode::Single }) {
+        auto  puppet     = MakeReplacementPuppet();
+        auto& animation  = puppet->anims[usize()];
+        animation.mode   = mode;
+        animation.length = 0;
+        animation.bone_tracks[usize()].frames.truncate(usize(1));
+        puppet->prepared();
+        for (double time : { -1.0, 0.0, 0.25, 10.0 }) {
+            auto       current = time;
+            const auto sample  = animation.getInterpolationInfo(&current);
+            EXPECT_EQ(sample.frame_a, usize());
+            EXPECT_EQ(sample.frame_b, usize());
+            EXPECT_DOUBLE_EQ(sample.t, 0.0);
+            EXPECT_DOUBLE_EQ(current, 0.0);
+        }
+        owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+        owe::PuppetLayer::AnimationLayer authored { .id = 1 };
+        layer.prepared(
+            slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+        EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), 10.0f);
+        animation.bone_tracks.clear();
+        EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), 4.0f);
+    }
+}
+
+TEST(Puppet, NonzeroClipsKeepLoopMirrorAndSingleEndpoints) {
+    auto  puppet    = MakeReplacementPuppet();
+    auto& animation = puppet->anims[usize()];
+    for (auto mode : { owe::Puppet::PlayMode::Loop,
+                       owe::Puppet::PlayMode::Mirror,
+                       owe::Puppet::PlayMode::Single }) {
+        animation.mode = mode;
+        double current = 0.25;
+        auto   sample  = animation.getInterpolationInfo(&current);
+        EXPECT_EQ(sample.frame_a, usize());
+        EXPECT_EQ(sample.frame_b, usize(1));
+        EXPECT_DOUBLE_EQ(sample.t, 0.25);
+        current = 1.0;
+        sample  = animation.getInterpolationInfo(&current);
+        if (mode == owe::Puppet::PlayMode::Loop) {
+            EXPECT_EQ(sample.frame_a, usize());
+            EXPECT_EQ(sample.frame_b, usize(1));
+            EXPECT_DOUBLE_EQ(sample.t, 0.0);
+            EXPECT_DOUBLE_EQ(current, 0.0);
+        } else if (mode == owe::Puppet::PlayMode::Mirror) {
+            EXPECT_EQ(sample.frame_a, usize(1));
+            EXPECT_EQ(sample.frame_b, usize());
+            EXPECT_DOUBLE_EQ(sample.t, 0.0);
+            EXPECT_DOUBLE_EQ(current, 1.0);
+        } else {
+            EXPECT_EQ(sample.frame_a, usize());
+            EXPECT_EQ(sample.frame_b, usize(1));
+            EXPECT_DOUBLE_EQ(sample.t, 1.0);
+            EXPECT_DOUBLE_EQ(current, 1.0);
+        }
+    }
+}
+
+TEST(Puppet, ReplacementLayersBlendSequentiallyFromReference) {
+    auto puppet = MakeReplacementPuppet();
+    for (bool reverse : { false, true }) {
+        owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+        owe::PuppetLayer::AnimationLayer authored[] = {
+            { .id = reverse ? 2 : 1, .blend = reverse ? 0.25 : 0.5 },
+            { .id = reverse ? 1 : 2, .blend = reverse ? 0.5 : 0.25 },
+        };
+        layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+        for (const auto& playback : layer.AnimationPlaybacks()) {
+            playback->SetFrame(i32(1));
+            playback->Pause();
+        }
+        EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), reverse ? 16.5f : 19.0f);
+        EXPECT_FLOAT_EQ(layer.boneTransform(1, 100.0)->translation().x(), reverse ? 16.5f : 19.0f);
+    }
+}
+
+TEST(Puppet, FirstLayerWeightAndVisibilityDoNotSelectAnAbsoluteAnchor) {
+    auto puppet = MakeReplacementPuppet();
+    for (bool additive : { false, true }) {
+        for (bool visible : { false, true }) {
+            for (double weight : { 0.0, 0.5, 1.0 }) {
+                owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+                owe::PuppetLayer::AnimationLayer authored {
+                    .id       = 1,
+                    .blend    = weight,
+                    .visible  = visible,
+                    .additive = additive,
+                };
+                layer.prepared(
+                    slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+                EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(),
+                                visible ? 4.0f + 6.0f * static_cast<float>(weight) : 4.0f);
+            }
+        }
+    }
+}
+
+TEST(Puppet, TransformFlagsPreserveMaskedTracksAndAcceptZeroPoses) {
+    for (int flag : { 0, 1, 2, 3 }) {
+        auto  puppet = MakeReplacementPuppet();
+        auto& track  = puppet->anims[usize()].bone_tracks[usize()];
+        track.unk    = flag;
+        for (auto& frame : track.frames) frame.position.setZero();
+        puppet->prepared();
+        owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+        owe::PuppetLayer::AnimationLayer authored { .id = 1 };
+        layer.prepared(
+            slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+        EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), (flag & 1) ? 4.0f : 0.0f);
+    }
+    auto puppet = MakeReplacementPuppet();
+    puppet->anims[usize()].bone_tracks[usize()].frames.clear();
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored { .id = 1 };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+    EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), 4.0f);
+}
+
+TEST(Puppet, MixedLayersAndMaskedReplacementPreserveCurrentPose) {
+    for (bool reverse : { false, true }) {
+        auto                             puppet = MakeReplacementPuppet();
+        owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+        owe::PuppetLayer::AnimationLayer authored[] = {
+            { .id = reverse ? 2 : 1, .blend = reverse ? 0.5 : 1.0, .additive = reverse },
+            { .id = reverse ? 1 : 2, .blend = reverse ? 1.0 : 0.5, .additive = ! reverse },
+        };
+        layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+        EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), reverse ? 10.0f : 23.0f);
+    }
+    auto puppet                                      = MakeReplacementPuppet();
+    puppet->anims[usize(1)].bone_tracks[usize()].unk = 1;
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored[] = { { .id = 1 }, { .id = 2 } };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+    EXPECT_FLOAT_EQ(layer.boneTransform(1, 0.0)->translation().x(), 10.0f);
+}
+
+TEST(Puppet, PartialReplacementInterpolatesRotationAndScaleFromReference) {
+    auto  puppet    = MakeReplacementPuppet();
+    auto& reference = *puppet->bones[usize()].animation_reference;
+    reference.rotate(Eigen::AngleAxisf(0.4f, Eigen::Vector3f::UnitZ()));
+    reference.scale(Eigen::Vector3f(2.0f, 3.0f, 1.0f));
+    auto& track                      = puppet->anims[usize()].bone_tracks[usize()];
+    track.frames[usize()].angle.x()  = -1.6f;
+    track.frames[usize(1)].angle.x() = 1.2f;
+    for (auto& frame : track.frames) frame.scale = Eigen::Vector3f(4.0f, 1.0f, 2.0f);
+    puppet->prepared();
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored { .id = 1, .blend = 0.25 };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+    Vec<owe::SceneAnimationEvent> events;
+    auto                          playback = layer.AnimationPlaybacks()[usize()].clone();
+    playback->Advance(0.0, events);
+    playback->Advance(0.25, events);
+    playback->Pause();
+    Eigen::Quaterniond sample;
+    sample.coeffs() = (0.75 * track.frames[usize()].quaternion.coeffs() +
+                       0.25 * track.frames[usize(1)].quaternion.coeffs())
+                          .normalized();
+    const Eigen::Quaterniond reference_rotation(Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitZ()));
+    Eigen::Quaterniond       expected_rotation;
+    expected_rotation.coeffs() =
+        (0.75 * reference_rotation.coeffs() + 0.25 * sample.coeffs()).normalized();
+    Eigen::Affine3f expected = Eigen::Affine3f::Identity();
+    expected.translate(Eigen::Vector3f(6.125f, 0.0f, 0.0f));
+    expected.rotate(expected_rotation.cast<float>());
+    expected.scale(Eigen::Vector3f(2.5f, 2.5f, 1.25f));
+    EXPECT_TRUE(layer.boneTransform(1, 0.0)->matrix().isApprox(expected.matrix(), 0.0001f));
+}
+
+TEST(Puppet, SharedModelKeepsInstanceTransformsIndependent) {
+    auto puppet = Arc<owe::Puppet>::make();
+    puppet->bones.emplace_back();
+    auto& child                    = puppet->bones.emplace_back();
+    child.bind_parent              = 0;
+    child.anim_parent              = 0;
+    child.file_parent              = 0;
+    child.local_bind.translation() = Eigen::Vector3f(0.0f, 5.0f, 0.0f);
+    auto& animation                = puppet->anims.emplace_back();
+    animation.id                   = 1;
+    animation.fps                  = 1.0;
+    animation.length               = 1;
+    animation.mode                 = owe::Puppet::PlayMode::Single;
+    auto& track                    = animation.bone_tracks.emplace_back();
+    for (float x : { 10.0f, 20.0f }) {
+        track.frames.push(owe::Puppet::BoneFrame {
+            .position = Eigen::Vector3f(x, 0.0f, 0.0f),
+            .angle    = Eigen::Vector3f::Zero(),
+            .scale    = Eigen::Vector3f::Ones(),
+        });
+    }
+    puppet->prepared();
+    owe::PuppetLayer                 first(puppet.clone(), nullptr);
+    owe::PuppetLayer                 second(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored { .id = 1 };
+    auto layers = slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1));
+    first.prepared(layers);
+    second.prepared(layers);
+    first.AnimationPlaybacks()[usize()]->Pause();
+    second.AnimationPlaybacks()[usize()]->Pause();
+    second.AnimationPlaybacks()[usize()]->SetFrame(i32(1));
+    const auto first_frame = first.genFrame(0.0);
+    ASSERT_EQ(first_frame.len(), usize(2));
+    EXPECT_FLOAT_EQ(first_frame[usize()].translation().x(), 10.0f);
+    EXPECT_FLOAT_EQ(first_frame[usize(1)].translation().x(), 10.0f);
+    const auto second_frame = second.genFrame(0.0);
+    EXPECT_FLOAT_EQ(second_frame[usize()].translation().x(), 20.0f);
+    EXPECT_FLOAT_EQ(second_frame[usize(1)].translation().x(), 20.0f);
+    EXPECT_FLOAT_EQ(first_frame[usize()].translation().x(), 10.0f);
+    EXPECT_FLOAT_EQ(first_frame[usize(1)].translation().x(), 10.0f);
+
+    first.AnimationPlaybacks()[usize()]->SetFrame(i32(1));
+    EXPECT_FLOAT_EQ(first.boneTransform(2, 0.0)->translation().y(), 5.0f);
+    first.AnimationPlaybacks()[usize()]->SetFrame(i32(0));
+    EXPECT_FLOAT_EQ(first.genFrame(0.0)[usize(1)].translation().x(), 10.0f);
+    EXPECT_FLOAT_EQ(second_frame[usize(1)].translation().x(), 20.0f);
+    first.prepared(slice<owe::PuppetLayer::AnimationLayer> {});
+    EXPECT_TRUE(first.genFrame(0.0)[usize(1)].matrix().isApprox(Eigen::Matrix4f::Identity()));
+    EXPECT_FLOAT_EQ(second_frame[usize(1)].translation().x(), 20.0f);
+}
+
+TEST(Puppet, AdditiveUsesSeparateAnimationReference) {
+    auto  puppet                  = Arc<owe::Puppet>::make();
+    auto& bone                    = puppet->bones.emplace_back();
+    bone.local_bind.translation() = Eigen::Vector3f(100.0f, 200.0f, 0.0f);
+    Eigen::Affine3f reference     = Eigen::Affine3f::Identity();
+    reference.translate(Eigen::Vector3f(10.0f, 20.0f, 0.0f));
+    reference.rotate(Eigen::AngleAxisf(0.25f, Eigen::Vector3f::UnitZ()));
+    reference.scale(Eigen::Vector3f(2.0f, 3.0f, 1.0f));
+    bone.animation_reference.insert(Eigen::Affine3f(reference));
+    for (int id : { 1, 2 }) {
+        auto& animation  = puppet->anims.emplace_back();
+        animation.id     = id;
+        animation.fps    = 1.0f;
+        animation.length = 1;
+        animation.mode   = owe::Puppet::PlayMode::Single;
+        auto& track      = animation.bone_tracks.emplace_back();
+        for (int frame : { 0, 1 }) {
+            track.frames.push(owe::Puppet::BoneFrame {
+                .position = Eigen::Vector3f(10.0f + (id == 2 ? 4.0f * frame : 0.0f), 20.0f, 0.0f),
+                .angle    = Eigen::Vector3f(0.0f, 0.0f, 0.25f),
+                .scale    = Eigen::Vector3f(2.0f, 3.0f, 1.0f),
+            });
+        }
+    }
+    puppet->prepared();
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored[] = {
+        { .id = 1, .blend = 1.0, .visible = true },
+        { .id = 2, .blend = 0.5, .visible = true, .additive = true },
+    };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+    for (const auto& playback : layer.AnimationPlaybacks()) playback->Pause();
+    auto expected = reference * bone.inv_bind;
+    EXPECT_TRUE(layer.genFrame(0.0)[usize()].matrix().isApprox(expected.matrix(), 0.0001f));
+    layer.AnimationPlaybacks()[usize(1)]->SetFrame(i32(1));
+    expected.pretranslate(Eigen::Vector3f(2.0f, 0.0f, 0.0f));
+    EXPECT_TRUE(layer.genFrame(0.0)[usize()].matrix().isApprox(expected.matrix(), 0.0001f));
+}
+
+TEST(Puppet, LegacyAdditiveOnlyStackUsesEachClipsFirstFrame) {
+    auto puppet                                           = Arc<owe::Puppet>::make();
+    puppet->additive_uses_first_frame                     = true;
+    puppet->bones.emplace_back().local_bind.translation() = Eigen::Vector3f(100.0f, 0.0f, 0.0f);
+    for (int id : { 1, 2 }) {
+        auto& animation  = puppet->anims.emplace_back();
+        animation.id     = id;
+        animation.fps    = 1.0f;
+        animation.length = 1;
+        animation.mode   = owe::Puppet::PlayMode::Single;
+        auto& track      = animation.bone_tracks.emplace_back();
+        for (int frame : { 0, 1 }) {
+            track.frames.push(owe::Puppet::BoneFrame {
+                .position = Eigen::Vector3f(10.0f * id + 4.0f * frame, 0.0f, 0.0f),
+                .angle    = Eigen::Vector3f::Zero(),
+                .scale    = Eigen::Vector3f::Ones(),
+            });
+        }
+    }
+    puppet->prepared();
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored[] = {
+        { .id = 1, .blend = 1.0, .visible = true, .additive = true },
+        { .id = 2, .blend = 0.5, .visible = true, .additive = true },
+    };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+    for (const auto& playback : layer.AnimationPlaybacks()) playback->Pause();
+    EXPECT_FLOAT_EQ(layer.genFrame(0.0)[usize()].translation().x(), -90.0f);
+    layer.AnimationPlaybacks()[usize(1)]->SetFrame(i32(1));
+    EXPECT_FLOAT_EQ(layer.genFrame(0.0)[usize()].translation().x(), -88.0f);
+}
+
+TEST(Puppet, ReferenceAdditiveUsesLocalRotationDeltaAndNormalizedLinearBlend) {
+    using Eigen::AngleAxisd;
+    using Eigen::Quaterniond;
+    using Eigen::Vector3d;
+    const Quaterniond reference(AngleAxisd(0.7, Vector3d::UnitX()));
+    const Quaterniond base(AngleAxisd(0.6, Vector3d::UnitZ()));
+    const Quaterniond sample_a =
+        AngleAxisd(1.8, Vector3d::UnitY()) * AngleAxisd(-0.4, Vector3d::UnitX());
+    const Quaterniond sample_b =
+        AngleAxisd(4.4, Vector3d::UnitZ()) * AngleAxisd(1.5, Vector3d::UnitY());
+    ASSERT_LT(sample_a.dot(sample_b), 0.0);
+
+    auto            puppet = Arc<owe::Puppet>::make();
+    auto&           bone   = puppet->bones.emplace_back();
+    Eigen::Affine3f rest   = Eigen::Affine3f::Identity();
+    rest.rotate(reference.cast<float>());
+    rest.scale(Eigen::Vector3f(2.0f, 3.0f, 1.0f));
+    bone.animation_reference.insert(Eigen::Affine3f(rest));
+    for (int id : { 1, 2 }) {
+        auto& animation  = puppet->anims.emplace_back();
+        animation.id     = id;
+        animation.fps    = 1.0;
+        animation.length = 1;
+        animation.mode   = owe::Puppet::PlayMode::Single;
+        auto& track      = animation.bone_tracks.emplace_back();
+        for (int frame : { 0, 1 }) {
+            const Eigen::Vector3f angle = id == 1      ? Eigen::Vector3f(0.0f, 0.0f, 0.6f)
+                                          : frame == 0 ? Eigen::Vector3f(-0.4f, 1.8f, 0.0f)
+                                                       : Eigen::Vector3f(0.0f, 1.5f, 4.4f);
+            track.frames.push(owe::Puppet::BoneFrame {
+                .position = Eigen::Vector3f(10.0f, 0.0f, 0.0f),
+                .angle    = angle,
+                .scale    = Eigen::Vector3f(2.0f, 3.0f, 1.0f),
+            });
+        }
+    }
+    puppet->prepared();
+    for (double weight : { 0.0, 0.25, 0.5, 1.0 }) {
+        for (double t : { 0.0, 0.25, 1.0 }) {
+            owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+            owe::PuppetLayer::AnimationLayer authored[] = {
+                { .id = 1 },
+                { .id = 2, .blend = weight, .additive = true },
+            };
+            layer.prepared(
+                slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+            Vec<owe::SceneAnimationEvent> events;
+            for (const auto& playback : layer.AnimationPlaybacks()) {
+                playback->Advance(0.0, events);
+                playback->Advance(t, events);
+                playback->Pause();
+            }
+            Quaterniond sample;
+            sample.coeffs() = ((1.0 - t) * sample_a.coeffs() - t * sample_b.coeffs()).normalized();
+            Quaterniond delta = reference.conjugate() * sample;
+            if (delta.w() < 0.0) delta.coeffs() *= -1.0;
+            Quaterniond weighted;
+            weighted.coeffs() = weight * delta.coeffs();
+            weighted.w() += 1.0 - weight;
+            weighted.normalize();
+            Eigen::Affine3f expected = Eigen::Affine3f::Identity();
+            expected.translate(
+                Eigen::Vector3f(10.0f + 10.0f * static_cast<float>(weight), 0.0f, 0.0f));
+            expected.rotate((base * weighted).cast<float>());
+            expected.scale(Eigen::Vector3f(2.0f, 3.0f, 1.0f));
+            EXPECT_TRUE(
+                layer.genFrame(0.0)[usize()].matrix().isApprox(expected.matrix(), 0.00001f));
+            EXPECT_TRUE(
+                layer.genFrame(100.0)[usize()].matrix().isApprox(expected.matrix(), 0.00001f));
+        }
+    }
+}
+
+TEST(Puppet, BoneScalarCurvesDoNotMaskTransformSamples) {
+    for (bool additive : { false, true }) {
+        for (double weight : { 0.0, 0.5, 1.0 }) {
+            auto  puppet    = MakeReplacementPuppet();
+            auto& animation = puppet->anims[usize()];
+            auto& curve     = animation.blend_curves.emplace_back();
+            curve.values.push(0.0f);
+            curve.values.push(1.0f);
+            for (auto& frame : animation.bone_tracks[usize()].frames) frame.scale.y() = 0.0f;
+            puppet->prepared();
+            owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+            owe::PuppetLayer::AnimationLayer authored { .id       = 1,
+                                                        .blend    = weight,
+                                                        .additive = additive };
+            layer.prepared(
+                slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+            auto playback = layer.AnimationPlaybacks()[usize()].clone();
+            playback->Pause();
+            for (int frame : { 0, 1 }) {
+                playback->SetFrame(i32(frame));
+                const auto pose = layer.boneTransform(1, 0.0);
+                ASSERT_TRUE(pose.is_some());
+                EXPECT_NEAR(pose->linear()(1, 1), 1.0 - weight, 0.00001);
+                EXPECT_NEAR(pose->translation().x(), 4.0 + weight * (6.0 + 10.0 * frame), 0.00001);
+            }
+        }
+    }
+}
+
+TEST(Puppet, FirstFrameRotationDeltasUseReferenceLocalSpace) {
+    auto puppet = Arc<owe::Puppet>::make();
+    puppet->bones.emplace_back();
+    puppet->additive_uses_first_frame = true;
+    auto& animation                   = puppet->anims.emplace_back();
+    animation.id                      = 1;
+    animation.fps                     = 1.0;
+    animation.length                  = 1;
+    animation.mode                    = owe::Puppet::PlayMode::Single;
+    auto& track                       = animation.bone_tracks.emplace_back();
+    track.frames.push(owe::Puppet::BoneFrame {
+        .position = Eigen::Vector3f::Zero(),
+        .angle    = Eigen::Vector3f(0.6f, -0.4f, 0.2f),
+        .scale    = Eigen::Vector3f::Ones(),
+    });
+    track.frames.push(owe::Puppet::BoneFrame {
+        .position = Eigen::Vector3f::Zero(),
+        .angle    = Eigen::Vector3f(-0.3f, 0.7f, -0.5f),
+        .scale    = Eigen::Vector3f::Ones(),
+    });
+    puppet->prepared();
+    const auto& base = track.frames[usize()].quaternion;
+    const auto& end  = track.frames[usize(1)].quaternion;
+    for (bool additive : { false, true }) {
+        for (double weight : { 0.25, 0.5, 1.0 }) {
+            owe::PuppetLayer::AnimationLayer authored {
+                .id       = 1,
+                .blend    = weight,
+                .additive = additive,
+            };
+            for (float time : { 0.0f, 0.25f, 1.0f }) {
+                owe::PuppetLayer layer(puppet.clone(), nullptr);
+                layer.prepared(
+                    slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+                Vec<owe::SceneAnimationEvent> events;
+                const auto&                   playback = layer.AnimationPlaybacks()[usize()];
+                playback->Advance(0.0, events);
+                playback->Advance(time, events);
+                playback->Pause();
+                const auto expected = base.slerp(weight, base.slerp(time, end));
+                EXPECT_TRUE(layer.genFrame(0.0)[usize()].linear().isApprox(
+                    expected.toRotationMatrix().cast<float>(), 0.00001f));
+            }
+        }
+    }
+}
+
+TEST(Puppet, SortCurvesDoNotScaleBoneTransforms) {
+    for (float scalar : { 0.0f, -6100.0f, 9500.0f }) {
+        auto puppet = Arc<owe::Puppet>::make();
+        puppet->bones.emplace_back();
+        auto& animation  = puppet->anims.emplace_back();
+        animation.id     = 688;
+        animation.mode   = owe::Puppet::PlayMode::Single;
+        animation.fps    = 1.0f;
+        animation.length = 1;
+        auto& track      = animation.bone_tracks.emplace_back();
+        track.frames.push(owe::Puppet::BoneFrame {
+            .position = Eigen::Vector3f::Zero(),
+            .angle    = Eigen::Vector3f::Zero(),
+            .scale    = Eigen::Vector3f::Ones(),
+        });
+        track.frames.push(owe::Puppet::BoneFrame {
+            .position = Eigen::Vector3f(4.0f, 0.0f, 0.0f),
+            .angle    = Eigen::Vector3f::Zero(),
+            .scale    = Eigen::Vector3f(1.0f, 0.5f, 1.0f),
+        });
+        auto& curve = animation.scalar_curves.emplace_back();
+        curve.values.emplace_back(scalar);
+        curve.values.emplace_back(scalar);
+        puppet->prepared();
+        owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+        owe::PuppetLayer::AnimationLayer authored {
+            .id       = 688,
+            .blend    = 0.5,
+            .visible  = true,
+            .additive = true,
+        };
+        layer.prepared(
+            slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+        layer.AnimationPlaybacks()[usize()]->SetFrame(i32(1));
+        layer.AnimationPlaybacks()[usize()]->Pause();
+        auto matrices = layer.genFrame(0.0);
+        ASSERT_EQ(matrices.len(), usize(1));
+        EXPECT_FLOAT_EQ(matrices[usize()].translation().x(), 2.0f);
+        EXPECT_FLOAT_EQ(matrices[usize()].linear()(1, 1), 0.75f);
+    }
+}
+
+TEST(Puppet, DrawOrderUsesPlaybackAndStableIntegerKeys) {
+    auto puppet = Arc<owe::Puppet>::make();
+    for (int depth : { 100, 200, 300 }) puppet->bones.emplace_back().draw_order = depth;
+    auto& animation  = puppet->anims.emplace_back();
+    animation.id     = 42;
+    animation.mode   = owe::Puppet::PlayMode::Single;
+    animation.fps    = 1.0f;
+    animation.length = 1;
+    for (float target : { 500.0f, -200.0f, 100.0f }) {
+        auto& curve = animation.scalar_curves.emplace_back();
+        curve.values.push(0.0f);
+        curve.values.emplace_back(target);
+    }
+    puppet->prepared();
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored { .id = 42, .blend = 0.5, .visible = true };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(&authored, usize(1)));
+    const owe::PuppetLayer::PartOrder parts[] = { { u32(0), i32(0) },
+                                                  { u32(1), i32(0) },
+                                                  { u32(2), i32(0) } };
+    const auto input = slice<owe::PuppetLayer::PartOrder>::from_raw_parts(parts, usize(3));
+    layer.AnimationPlaybacks()[usize()]->Pause();
+    layer.AnimationPlaybacks()[usize()]->SetFrame(i32(1));
+    auto order = layer.DrawOrder(input);
+    ASSERT_EQ(order.len(), usize(3));
+    EXPECT_EQ(order[usize(0)], usize(1));
+    EXPECT_EQ(order[usize(1)], usize(2));
+    EXPECT_EQ(order[usize(2)], usize(0));
+    layer.AnimationPlaybacks()[usize()]->SetFrame(i32(0));
+    order = layer.DrawOrder(input);
+    EXPECT_EQ(order[usize(0)], usize(0));
+    EXPECT_EQ(order[usize(1)], usize(1));
+    EXPECT_EQ(order[usize(2)], usize(2));
+}
+
+TEST(Puppet, DrawOrderKeepsTiesAndAppliesPartOffsets) {
+    auto puppet                             = Arc<owe::Puppet>::make();
+    puppet->bones.emplace_back().draw_order = 100;
+    puppet->prepared();
+    owe::PuppetLayer layer(puppet.clone(), nullptr);
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer> {});
+    const owe::PuppetLayer::PartOrder parts[] = { { u32(0), i32(0) },
+                                                  { u32(0), i32(-200) },
+                                                  { u32(0), i32(0) } };
+    const auto                        order =
+        layer.DrawOrder(slice<owe::PuppetLayer::PartOrder>::from_raw_parts(parts, usize(3)));
+    EXPECT_EQ(order[usize(0)], usize(1));
+    EXPECT_EQ(order[usize(1)], usize(0));
+    EXPECT_EQ(order[usize(2)], usize(2));
+}
+
+TEST(Puppet, DrawOrderBoundsAdditiveAgainstCurrentAndSample) {
+    auto puppet                             = Arc<owe::Puppet>::make();
+    puppet->bones.emplace_back().draw_order = 100;
+    puppet->bones.emplace_back().draw_order = 100;
+    for (int id : { 1, 2 }) {
+        auto& animation  = puppet->anims.emplace_back();
+        animation.id     = id;
+        animation.fps    = 1.0f;
+        animation.length = 1;
+        animation.scalar_curves.emplace_back().values.push(id == 1 ? 300.0f : 150.0f);
+        animation.scalar_curves.emplace_back().values.push(id == 1 ? 200.0f : 325.0f);
+    }
+    puppet->prepared();
+    owe::PuppetLayer                 layer(puppet.clone(), nullptr);
+    owe::PuppetLayer::AnimationLayer authored[] = {
+        { .id = 1, .blend = 1.0, .visible = true },
+        { .id = 2, .blend = 1.0, .visible = true, .additive = true },
+    };
+    layer.prepared(slice<owe::PuppetLayer::AnimationLayer>::from_raw_parts(authored, usize(2)));
+    const owe::PuppetLayer::PartOrder parts[] = { { u32(0), i32(0) }, { u32(1), i32(0) } };
+    const auto                        order =
+        layer.DrawOrder(slice<owe::PuppetLayer::PartOrder>::from_raw_parts(parts, usize(2)));
+    EXPECT_EQ(order[usize(0)], usize(0));
+    EXPECT_EQ(order[usize(1)], usize(1));
+}
+
+TEST(MdlMesh, DrawOrderWithoutAnimationPreservesFileOrder) {
+    auto puppet = Arc<owe::Puppet>::make();
+    puppet->prepared();
+    auto layer = Arc<owe::PuppetLayer>::make(puppet.clone(), nullptr);
+    layer->prepared(slice<owe::PuppetLayer::AnimationLayer> {});
+    owe::Mdl::Mesh source;
+    source.parts.push(owe::Mdl::Mesh::Part { 2, 0, 3 });
+    owe::SceneMesh::Submesh submesh;
+    submesh.draw_ranges.push_back({ u32(0), u32(3) });
+    owe::MdlParser::BindDrawOrder(submesh, source, layer.clone());
+    EXPECT_TRUE(submesh.draw_range_order.is_none());
+}
+
+TEST(MdlMesh, DrawOrderOwnsFilteredPartMapping) {
+    auto puppet = Arc<owe::Puppet>::make();
+    for (int depth : { 100, 200, 300 }) puppet->bones.emplace_back().draw_order = depth;
+    puppet->anims.emplace_back().scalar_curves.emplace_back();
+    puppet->prepared();
+    auto layer = Arc<owe::PuppetLayer>::make(puppet.clone(), nullptr);
+    layer->prepared(slice<owe::PuppetLayer::AnimationLayer> {});
+    owe::SceneMesh::Submesh submesh;
+    {
+        owe::Mdl::Mesh source;
+        source.parts.push(owe::Mdl::Mesh::Part { 2, 0, 3 });
+        source.parts.push(owe::Mdl::Mesh::Part { 1, 3, 3 });
+        source.parts.push(owe::Mdl::Mesh::Part { 0, 6, 3 });
+        submesh.draw_ranges.push_back({ u32(0), u32(3) });
+        submesh.draw_ranges.push_back({ u32(6), u32(3) });
+        owe::MdlParser::BindDrawOrder(submesh, source, layer.clone());
+    }
+    ASSERT_TRUE(submesh.draw_range_order.is_some());
+    const auto order = (*submesh.draw_range_order)->operator()();
+    ASSERT_EQ(order.len(), usize(2));
+    EXPECT_EQ(order[usize(0)], usize(1));
+    EXPECT_EQ(order[usize(1)], usize(0));
+}
+
+TEST(MdlMesh, Mdlv26GroupsAndMdla7ExtensionsRespectBlockBoundaries) {
+    const auto dir = std::filesystem::temp_directory_path() / "owe-mdl-groups";
+    std::filesystem::create_directories(dir);
+    MdlMount mount(dir);
+    ASSERT_TRUE(mount.ok());
+
+    std::vector<std::uint8_t> bytes;
+    auto append = [&](std::string_view text) {
+        AppendString(bytes, text);
+    };
+    auto word = [&](std::uint32_t value) {
+        AppendU32(bytes, value);
+    };
+    auto zeros = [&](std::size_t count) {
+        bytes.insert(bytes.end(), count, 0);
+    };
+    auto offset = [&] {
+        return static_cast<std::uint32_t>(bytes.size());
+    };
+    append("MDLV0026");
+    word(1);
+    word(1);
+    word(1);
+    append("mesh.json");
+    zeros(4 + 24); // flags and bounds
+    word(1);
+    zeros(4 + 4 + 2 + 4); // empty vertices, indices, parts and masks
+    word(0);
+    word(1);
+    zeros(2); // selected entry
+    word(1);
+    word(1);
+    const auto index = bytes.size();
+    word(0);
+    append("MDLS0001");
+    word(offset() + 8);
+    word(0);
+    append("MDLA0007");
+    const auto end = bytes.size();
+    word(0);
+    word(2);
+    auto animation = [&](unsigned id) {
+        word(id);
+        word(0);
+        append("clip");
+        append("loop");
+        word(0x41c00000);           // 24 fps
+        zeros(12 + 4 + 2 + 24 + 1); // no tracks, bounds, draw order
+        word(0);                    // events
+    };
+    animation(1);
+    word(1);
+    word(2);
+    word(0);
+    const auto size = bytes.size();
+    word(3);
+    append("ab"); // three bytes with the terminating zero
+    animation(2);
+    word(0);
+    zeros(12);
+    for (unsigned i = 0; i < 4; ++i) bytes[end + i] = static_cast<std::uint8_t>(offset() >> (8 * i));
+    bytes.push_back(0);
+    auto parse = [&](owe::Mdl& mdl) {
+        WriteBytes(dir / "test.mdl", bytes);
+        owe::Services context;
+        return mount.Parse("test.mdl", context, mdl);
+    };
+    owe::Mdl valid;
+    ASSERT_TRUE(parse(valid));
+    ASSERT_EQ(valid.mesh_groups.len(), usize(1));
+    ASSERT_EQ(valid.mesh_groups[usize()].entries.len(), usize(1));
+    ASSERT_EQ(valid.mesh_groups[usize()].entries[usize()].len(), usize(1));
+    EXPECT_EQ(valid.mesh_groups[usize()].entries[usize()][usize()], 0u);
+    ASSERT_TRUE(valid.puppet.is_some());
+    ASSERT_EQ((*valid.puppet)->anims.len(), usize(2));
+    EXPECT_EQ((*valid.puppet)->anims[usize(1)].id, 2);
+
+    bytes[size] = std::uint8_t(255);
+    owe::Mdl bad_extension;
+    EXPECT_FALSE(parse(bad_extension));
+    bytes[size]  = std::uint8_t(3);
+    bytes[index] = std::uint8_t(1);
+    owe::Mdl bad_index;
+    EXPECT_FALSE(parse(bad_index));
+    std::filesystem::remove_all(dir);
+}
+
+std::size_t FloatOffset(const owe::SceneVertexArray& vertices, ref<str> name) {
+    return static_cast<std::size_t>(
+               vertices.GetAttrOffsetMap().at(rstd::cppstd::to_string(name)).offset.to_primitive()) /
+           sizeof(float);
+}
+
+TEST(MdlMesh, ExplicitUvScalePreservesSecondaryCoordinatesAndSource) {
+    for (bool parts : { false, true }) {
+        for (int secondary : { 0, 1, 2 }) {
+            owe::Mdl::Mesh source;
+            source.positions.push(array<float, 3> { 1.0f, 2.0f, 3.0f });
+            source.texcoords.push(array<float, 2> { 0.5f, 0.75f });
+            source.indices.push(array<rstd::uint32_t, 3> { 0u, 0u, 0u });
+            if (parts) source.parts.push(owe::Mdl::Mesh::Part { 0, 0, 3 });
+            if (secondary == 1) source.part_uv2.push(array<float, 2> { 0.125f, 0.25f });
+            if (secondary == 2) source.texcoord2.push(array<float, 2> { 0.125f, 0.25f });
+
+            for (const auto scale :
+                 { array<float, 2> { 0.5f, 0.25f }, array<float, 2> { 1.0f, 1.0f } }) {
+                owe::SceneMesh::Submesh submesh;
+                owe::MdlParser::GenMeshFromMdl(submesh, source, scale);
+                ASSERT_EQ(submesh.vertex_arrays.size(), 1u);
+                const auto& vertex = submesh.vertex_arrays[0];
+                const auto  uv     = FloatOffset(vertex, owe::VAttr::TexCoord.name);
+                EXPECT_FLOAT_EQ(vertex.Data()[uv], 0.5f * scale[usize()]);
+                EXPECT_FLOAT_EQ(vertex.Data()[uv + 1], 0.75f * scale[usize(1)]);
+                EXPECT_FLOAT_EQ(vertex.Data()[0], 1.0f);
+                EXPECT_FLOAT_EQ(vertex.Data()[1], 2.0f);
+                EXPECT_FLOAT_EQ(vertex.Data()[2], 3.0f);
+                if (secondary != 0) {
+                    const auto uv4 =
+                        FloatOffset(vertex, owe::VAttr::TexCoordVec4.name);
+                    EXPECT_FLOAT_EQ(vertex.Data()[uv4], 0.5f * scale[usize()]);
+                    EXPECT_FLOAT_EQ(vertex.Data()[uv4 + 1], 0.75f * scale[usize(1)]);
+                    EXPECT_FLOAT_EQ(vertex.Data()[uv4 + 2], 0.125f);
+                    EXPECT_FLOAT_EQ(vertex.Data()[uv4 + 3], 0.25f);
+                }
+                EXPECT_FLOAT_EQ(source.texcoords[usize()][usize()], 0.5f);
+                EXPECT_FLOAT_EQ(source.texcoords[usize()][usize(1)], 0.75f);
+            }
+        }
+    }
+}
+
+TEST(MdlMesh, MaskUvScaleMatchesMainMeshWithoutChangingPartSelection) {
+    owe::Mdl::Mesh source;
+    source.positions.push(array<float, 3> { 1.0f, 2.0f, 3.0f });
+    source.texcoords.push(array<float, 2> { 0.5f, 0.75f });
+    source.part_uv2.push(array<float, 2> { 0.125f, 0.25f });
+    source.indices.push(array<rstd::uint32_t, 3> { 0u, 0u, 0u });
+    source.indices.push(array<rstd::uint32_t, 3> { 0u, 0u, 0u });
+    source.parts.push(owe::Mdl::Mesh::Part { 12, 0, 3 });
+    source.parts.push(owe::Mdl::Mesh::Part { 34, 3, 3 });
+    Vec<rstd::uint32_t> selected;
+    selected.push(1u);
+    for (const auto scale : { array<float, 2> { 0.5f, 0.25f }, array<float, 2> { 1.0f, 1.0f } }) {
+        owe::SceneMesh::Submesh main, mask;
+        owe::MdlParser::GenMeshFromMdl(main, source, scale);
+        owe::MdlParser::GenMaskSubmeshFromMdl(mask, source, selected.as_slice(), scale);
+        ASSERT_EQ(mask.draw_ranges.size(), 1u);
+        EXPECT_EQ(mask.draw_ranges[0].first_index, u32(3));
+        EXPECT_EQ(mask.draw_ranges[0].index_count, u32(3));
+        const auto& vertex  = mask.vertex_arrays[0];
+        const auto& primary = main.vertex_arrays[0];
+        const auto  uv =
+            FloatOffset(vertex, owe::VAttr::TexCoord.name);
+        EXPECT_FLOAT_EQ(vertex.Data()[uv], 0.5f * scale[usize()]);
+        EXPECT_FLOAT_EQ(vertex.Data()[uv + 1], 0.75f * scale[usize(1)]);
+        EXPECT_FLOAT_EQ(vertex.Data()[uv], primary.Data()[uv]);
+        EXPECT_FLOAT_EQ(vertex.Data()[uv + 1],
+                        primary.Data()[uv + 1]);
+    }
+}
+
 // 三个夹具各截断到每一个长度，每个字节各做两种位翻转（最高位把计数变成巨大值，低位让读法错位）：
 // 解析器必须正常返回（成功或解析失败），不许 panic 或分配失败崩溃。
 TEST(MdlParser, SurvivesTruncationAndBitFlips) {
