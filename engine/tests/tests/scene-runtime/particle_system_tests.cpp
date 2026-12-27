@@ -531,45 +531,6 @@ TEST(ParticleInstanceModifiers, SharesStateAndFiltersDisabledOverrides) {
     EXPECT_TRUE(unfiltered.ControlpointsEnabled());
 }
 
-TEST(ParticleSubSystem, ResolvesWorldControlpointOverridesThroughOwnerTransform) {
-    owe::Scene             scene;
-    auto                   mesh = std::make_shared<owe::SceneMesh>();
-    owe::ParticleSubSystem subsystem(scene,
-                                     nullptr,
-                                     mesh,
-                                     u32(1),
-                                     f64(),
-                                     u32(1),
-                                     f64(1.0),
-                                     owe::ParticleSubSystem::SpawnType::STATIC,
-                                     owe::ParticleAnimationSpec {});
-
-    auto points                  = subsystem.ControlpointsMut();
-    points[usize(1)].base_offset = Eigen::Vector3d { 0.0, -450.0, 0.0 };
-    points[usize(1)].worldspace  = true;
-    points[usize(2)].base_offset = Eigen::Vector3d { 3.0, 4.0, 0.0 };
-    points[usize(2)].worldspace  = true;
-    points[usize(3)].base_offset = Eigen::Vector3d { 1.0, 2.0, 0.0 };
-
-    auto owner    = rstd::sync::Arc<owe::SceneNode>::make(Eigen::Vector3f { 100.0f, 200.0f, 0.0f },
-                                                          Eigen::Vector3f { 2.0f, 4.0f, 1.0f },
-                                                          Eigen::Vector3f::Zero());
-    auto override = rstd::sync::Arc<owe::wpscene::ParticleInstanceoverride>::make();
-    override->enabled         = true;
-    override->controlpoint[1] = Some(std::array<float, 3> { 120.0f, 240.0f, 0.0f });
-    override->controlpoint[3] = Some(std::array<float, 3> { 3.0f, 4.0f, 0.0f });
-    subsystem.SetOwnerNode(owner.as_ptr());
-    subsystem.SetInstanceModifiers(owe::ParticleInstanceModifiers(
-        override.clone(), owe::wpscene::Particle::EFlags { 0 }, true));
-    subsystem.Finalize();
-    subsystem.Tick(f64(), false);
-
-    auto resolved = subsystem.Controlpoints();
-    EXPECT_TRUE(resolved[usize(1)].offset.isApprox(Eigen::Vector3d { 10.0, 10.0, 0.0 }));
-    EXPECT_TRUE(resolved[usize(2)].offset.isApprox(Eigen::Vector3d { 3.0, 4.0, 0.0 }));
-    EXPECT_TRUE(resolved[usize(3)].offset.isApprox(Eigen::Vector3d { 4.0, 6.0, 0.0 }));
-}
-
 TEST(ParticleSubSystem, ResolvesWorldSpaceControlpointsForSimulation) {
     owe::Scene             scene;
     auto                   mesh = std::make_shared<owe::SceneMesh>();
@@ -758,6 +719,215 @@ TEST(ParticleSubSystem, UsesEmitterPeriodLimitForImplicitControlpointSequenceCou
     EXPECT_TRUE(positions[usize(1)].isApprox(Eigen::Vector3f { 100.0f, 0.0f, 0.0f }));
     EXPECT_TRUE(positions[usize(2)].isApprox(Eigen::Vector3f { 200.0f, 0.0f, 0.0f }));
     EXPECT_TRUE(positions[usize(3)].isApprox(Eigen::Vector3f { 300.0f, 0.0f, 0.0f }));
+}
+
+TEST(ParticleSubSystem, AppliesTurbulenceMaskAsAxisWeights) {
+    auto simulate = [](std::string_view config) -> Eigen::Vector3f {
+        owe::Scene             scene;
+        auto                   mesh = std::make_shared<owe::SceneMesh>();
+        owe::ParticleSubSystem subsystem(scene,
+                                         nullptr,
+                                         mesh,
+                                         u32(1),
+                                         f64(1.0),
+                                         u32(1),
+                                         f64(1.0),
+                                         owe::ParticleSubSystem::SpawnType::STATIC,
+                                         owe::ParticleAnimationSpec {});
+        subsystem.AddInitializer(owe::ParticleParser::GenInitializer(
+            owe::ParseNJson(R"({"name":"lifetimerandom","min":10,"max":10})").unwrap(), u32(1), nullptr));
+        subsystem.AddEmitter(particle::MakeParticleProgram<particle::ParticleEmitterProgram>(
+            owe::BoxEmitterProgram(subsystem.SpawnPipeline(),
+                                   owe::ParticleBoxEmitterArgs {
+                                       .origin        = { 31.0f, 73.0f, 17.0f },
+                                       .instantaneous = u32(1),
+                                   },
+                                   usize())));
+        subsystem.AddOperator(owe::ParticleParser::GenOperator(
+            owe::ParseNJson(config).unwrap(),
+            owe::ParticleInstanceModifiers(rstd::sync::Arc<owe::wpscene::ParticleInstanceoverride>::make(),
+                                           owe::wpscene::Particle::EFlags { 0 },
+                                           false),
+            subsystem,
+            usize()));
+        subsystem.Finalize();
+        subsystem.Tick(f64(1.0 / 60.0), false);
+        subsystem.Tick(f64(1.0 / 60.0), false);
+        auto&                        storage = subsystem.System().Instance(usize()).Storage();
+        particle::ParticleSlotReader value(storage, particle::ParticleSlot {});
+        return value.Read(subsystem.Attributes().velocity);
+    };
+    auto full =
+        simulate(R"({"name":"turbulence","mask":"1 1 1","speedmin":100,"speedmax":100})");
+    ASSERT_GT(full.norm(), 0.01f);
+    ASSERT_GT(std::abs(full.y()), 0.001f);
+    auto fractional =
+        simulate(R"({"name":"turbulence","mask":"0 0.01 0","speedmin":100,"speedmax":100})");
+    EXPECT_FLOAT_EQ(fractional.x(), 0.0f);
+    EXPECT_NEAR(fractional.y(), full.y() * 0.01f, 1e-6f);
+    EXPECT_FLOAT_EQ(fractional.z(), 0.0f);
+    auto scaled =
+        simulate(R"({"name":"turbulence","mask":"0.5 2 -1","speedmin":100,"speedmax":100})");
+    EXPECT_NEAR(scaled.x(), full.x() * 0.5f, 1e-6f);
+    EXPECT_NEAR(scaled.y(), full.y() * 2.0f, 1e-6f);
+    EXPECT_NEAR(scaled.z(), -full.z(), 1e-6f);
+    auto defaults = simulate(R"({"name":"turbulence","speedmin":100,"speedmax":100})");
+    EXPECT_FLOAT_EQ(defaults.x(), full.x());
+    EXPECT_FLOAT_EQ(defaults.y(), full.y());
+    EXPECT_FLOAT_EQ(defaults.z(), 0.0f);
+}
+
+TEST(ParticleSubSystem, SphereEmittersPreserveSignedDistanceRanges) {
+    struct Case {
+        std::string_view emitter;
+        float    minimum;
+        float    maximum;
+    };
+    const std::array<Case, 10> cases {
+        Case {
+            R"({"name":"sphererandom","distancemin":0,"distancemax":-30,"directions":"1 1.5 2"})",
+            0.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":-30,"distancemax":0,"directions":"1 1.5 2"})",
+            0.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":-30,"distancemax":-10,"directions":"1 1.5 2"})",
+            10.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":30,"distancemax":10,"directions":"1 1.5 2"})",
+            10.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":10,"distancemax":30,"directions":"1 1.5 2"})",
+            10.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":30,"distancemax":30,"directions":"1 1.5 2"})",
+            30.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":0,"distancemax":0,"directions":"1 1.5 2"})",
+            0.0f,
+            0.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":-10,"distancemax":30,"directions":"1 1.5 2"})",
+            0.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":0,"distancemax":-30,"directions":"1 1.5 0"})",
+            0.0f,
+            30.0f },
+        Case {
+            R"({"name":"sphererandom","distancemin":0,"distancemax":-30,"directions":"1 0 0"})",
+            0.0f,
+            30.0f },
+    };
+    const Eigen::Vector3f origin { 7.0f, 11.0f, 13.0f };
+    for (const auto& value : cases) {
+        owe::wpscene::Emitter emitter;
+        ASSERT_TRUE(emitter.FromJson(owe::ParseNJson(value.emitter).unwrap()));
+        emitter.instantaneous = u32(128);
+        emitter.origin        = { origin.x(), origin.y(), origin.z() };
+        emitter.speedmin = emitter.speedmax = 0.5f;
+        owe::Scene             scene;
+        owe::ParticleSubSystem subsystem(scene,
+                                         nullptr,
+                                         std::make_shared<owe::SceneMesh>(),
+                                         u32(128),
+                                         f64(1.0),
+                                         u32(1),
+                                         f64(1.0),
+                                         owe::ParticleSubSystem::SpawnType::STATIC,
+                                         owe::ParticleAnimationSpec {});
+        subsystem.AddInitializer(owe::ParticleParser::GenInitializer(
+            owe::ParseNJson(R"({"name":"lifetimerandom","min":10,"max":10})").unwrap(), u32(1), nullptr));
+        subsystem.AddEmitter(owe::ParticleParser::GenEmitter(emitter, subsystem, usize()));
+        subsystem.Finalize();
+        subsystem.Tick(f64(), false);
+        auto& storage    = subsystem.System().Instance(usize()).Storage();
+        auto  positions  = storage.Values(subsystem.Attributes().position);
+        auto  velocities = storage.Values(subsystem.Attributes().velocity);
+        ASSERT_EQ(positions.len(), usize(128));
+        Eigen::Vector3f spread = Eigen::Vector3f::Zero();
+        for (usize index {}; index < positions.len(); ++index) {
+            Eigen::Vector3f offset     = positions[index] - origin;
+            Eigen::Vector3f normalized = offset;
+            for (usize axis {}; axis < usize(3); ++axis) {
+                auto component = axis.to_primitive();
+                if (emitter.directions[axis.to_primitive()] == 0.0f) {
+                    EXPECT_FLOAT_EQ(offset[component], 0.0f);
+                } else {
+                    normalized[component] /= emitter.directions[axis.to_primitive()];
+                }
+            }
+            EXPECT_TRUE(positions[index].allFinite());
+            EXPECT_TRUE(velocities[index].allFinite());
+            EXPECT_GE(normalized.norm(), value.minimum - 1e-4f);
+            EXPECT_LE(normalized.norm(), value.maximum + 1e-4f);
+            if (offset.squaredNorm() > 1e-8f) {
+                EXPECT_TRUE(velocities[index].isApprox(0.5f * offset.normalized(), 1e-4f));
+            } else {
+                EXPECT_TRUE(velocities[index].isZero());
+            }
+            spread = spread.cwiseMax(offset.cwiseAbs());
+        }
+        if (value.maximum > 0.0f) {
+            for (usize axis {}; axis < usize(3); ++axis) {
+                if (emitter.directions[axis.to_primitive()] != 0.0f) EXPECT_GT(spread[axis.to_primitive()], 1.0f);
+            }
+        }
+    }
+}
+
+TEST(ParticleSubSystem, ResolvesControlpointOverridesInTheirAuthoredSpace) {
+    owe::Scene             scene;
+    auto                   mesh = std::make_shared<owe::SceneMesh>();
+    owe::ParticleSubSystem subsystem(scene,
+                                     nullptr,
+                                     mesh,
+                                     u32(1),
+                                     f64(),
+                                     u32(1),
+                                     f64(1.0),
+                                     owe::ParticleSubSystem::SpawnType::STATIC,
+                                     owe::ParticleAnimationSpec {});
+
+    auto points                  = subsystem.ControlpointsMut();
+    points[usize(1)].base_offset = Eigen::Vector3d { 0.0, -450.0, 0.0 };
+    points[usize(1)].worldspace  = true;
+    points[usize(2)].base_offset = Eigen::Vector3d { 3.0, 4.0, 0.0 };
+    points[usize(2)].worldspace  = true;
+    points[usize(3)].base_offset = Eigen::Vector3d { 1.0, 2.0, 0.0 };
+
+    auto owner    = rstd::sync::Arc<owe::SceneNode>::make(Eigen::Vector3f { 100.0f, 200.0f, 0.0f },
+                                                          Eigen::Vector3f { 2.0f, 4.0f, 1.0f },
+                                                          Eigen::Vector3f::Zero());
+    auto override = rstd::sync::Arc<owe::wpscene::ParticleInstanceoverride>::make();
+    override->enabled                = true;
+    override->controlpoint[(1)] = Some(std::array<float, 3> { 120.0f, 240.0f, 0.0f });
+    override->controlpoint[(3)] = Some(std::array<float, 3> { 3.0f, 4.0f, 0.0f });
+    subsystem.SetOwnerNode(owner.as_ptr());
+    subsystem.SetInstanceModifiers(owe::ParticleInstanceModifiers(
+        override.clone(), owe::wpscene::Particle::EFlags { 0 }, true));
+    subsystem.Finalize();
+    subsystem.Tick(f64(), false);
+
+    auto resolved = subsystem.Controlpoints();
+    EXPECT_TRUE(resolved[usize(1)].offset.isApprox(Eigen::Vector3d { 10.0, 10.0, 0.0 }));
+    EXPECT_TRUE(resolved[usize(2)].offset.isApprox(Eigen::Vector3d { 3.0, 4.0, 0.0 }));
+    EXPECT_TRUE(resolved[usize(3)].offset.isApprox(Eigen::Vector3d { 3.0, 4.0, 0.0 }));
+
+    override->controlpoint[(3)] = Some(std::array<float, 3> { 0.0f, 0.0f, 0.0f });
+    subsystem.Tick(f64(), false);
+    EXPECT_TRUE(subsystem.Controlpoints()[usize(3)].offset.isZero());
+
+    override->controlpoint[(3)] = None();
+    subsystem.Tick(f64(), false);
+    EXPECT_TRUE(
+        subsystem.Controlpoints()[usize(3)].offset.isApprox(Eigen::Vector3d { 1.0, 2.0, 0.0 }));
 }
 
 TEST(ParticleSubSystem, MapsParentParticlesIntoStaticChildControlpoints) {
