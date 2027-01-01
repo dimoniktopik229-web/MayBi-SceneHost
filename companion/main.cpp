@@ -16,6 +16,7 @@
 #include <CLI11.hpp>
 #include <new>
 #include "JsonNlohmann.hpp"
+#include "FrameTimer.hpp"
 #include "LiveInput.hpp"
 import rstd;
 import rstd.cppstd;
@@ -231,6 +232,7 @@ int main(int argc, char** argv) {
         info.height = static_cast<uint16_t>(height);
         info.max_readback_bytes = uint64_t(width) * height * 4;
         info.borrow_cpu_readback = true;
+        info.cpu_format = VK_FORMAT_B8G8R8A8_UNORM; // the order MayBi shows, so nobody has to swap colours
         owe::OfflineOptions options;
         options.fps_num = fps; options.fps_den = 1;
         options.epoch_ms = epoch_ms;
@@ -257,8 +259,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "MayBi live: mouse 1\nMayBi live: media 1\n");
             fflush(stderr);
         }
-        std::vector<uint8_t> bgra(uint64_t(width) * height * 4);
         const double dt = 1.0 / fps;
+        const FrameTimer timer;
         auto deadline = std::chrono::steady_clock::now();
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(dt));
         bool errors_reported = false;
@@ -296,22 +298,18 @@ int main(int argc, char** argv) {
             }
             {
                 const auto& frame = session.readback();
-                const auto rgba = frame.pixelBytes();
-                if (frame.width != width || frame.height != height || frame.row_pitch < width * 4 || rgba.size() < uint64_t(frame.row_pitch) * height)
+                const auto pixels = frame.pixelBytes();
+                const auto size = size_t(width) * height * 4;
+                if (frame.width != width || frame.height != height || frame.row_pitch != width * 4 || pixels.size() < size)
                     throw std::runtime_error("unexpected scene frame layout");
-                for (size_t y = 0; y < height; ++y)
-                    for (size_t x = 0; x < width; ++x) {
-                        const size_t src = y * frame.row_pitch + x * 4, dst = (y * width + x) * 4;
-                        bgra[dst] = rgba[src+2]; bgra[dst+1] = rgba[src+1]; bgra[dst+2] = rgba[src]; bgra[dst+3] = rgba[src+3];
-                    }
+                // Straight from the memory the GPU wrote to. A pipe nobody reads keeps only this frame waiting.
+                if (fwrite(pixels.data(), 1, size, stdout) != size) return 0;
             }
-            // Release the mapped frame before the output pipe can block.
             if (!session.releaseBorrowedPixels()) throw std::runtime_error("could not release borrowed scene frame");
-            if (fwrite(bgra.data(), 1, bgra.size(), stdout) != bgra.size()) return 0;
             deadline += period;
             const auto now = std::chrono::steady_clock::now();
             if (deadline < now) deadline = now; // bounded catch-up, no burst backlog
-            std::this_thread::sleep_until(deadline);
+            timer.WaitUntil(deadline);
         }
     } catch (const std::exception& e) {
         fprintf(stderr, "MayBi live: %.2048s\n", e.what());
