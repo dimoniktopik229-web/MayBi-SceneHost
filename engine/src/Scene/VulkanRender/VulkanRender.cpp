@@ -662,9 +662,13 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
         }
         m_capture_target = std::move(info.capture_target);
     }
-    if (info.width == 0 || info.height == 0 ||
-        info.cpu_format != VK_FORMAT_R8G8B8A8_UNORM || info.readback_timeout_ns == 0) {
-        rstd_error("CPU readback requires nonzero dimensions/timeout, RGBA8, and no external swapchain");
+    // BGRA8 is for plain frames only: sampling, encoding and GPU readback work on RGBA8 words.
+    const bool plain_frames = info.borrow_cpu_readback && ! info.gpu_encode && ! info.gpu_readback &&
+        info.sample_width == 0 && info.sample_height == 0;
+    if (info.width == 0 || info.height == 0 || info.readback_timeout_ns == 0 ||
+        (info.cpu_format != VK_FORMAT_R8G8B8A8_UNORM &&
+         ! (plain_frames && info.cpu_format == VK_FORMAT_B8G8R8A8_UNORM))) {
+        rstd_error("CPU readback requires nonzero dimensions/timeout, RGBA8 (or BGRA8 for plain frames), and no external swapchain");
         return false;
     }
     const std::uint64_t bytes = std::uint64_t(info.width) * info.height * 4;

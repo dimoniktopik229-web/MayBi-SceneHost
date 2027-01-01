@@ -4,6 +4,7 @@ GPL-2.0 asks for a note on every changed file, with a date. New entries go on to
 
 | Date | Files | Change |
 | --- | --- | --- |
+| 2027-01-01 | `engine/src/Scene/VulkanRender/VulkanRender.cpp` | Plain frames can be read back as BGRA8 |
 | 2027-01-01 | `engine/src/Scene/Script/Script.cpp` | Layers a script makes and destroys are given out again instead of piling up |
 | 2027-01-01 | `engine/src/Scene/OfflineSession.cpp`, `engine/src/Scene/VulkanRender/Pass/CustomShaderPass.cpp`, `engine/src/Scene/VulkanRender/Pass/CustomShaderPass.cppm`, `engine/src/Scene/VulkanRender/Pass/VulkanPass.cppm`, `engine/src/Scene/VulkanRender/Program.cppm`, `engine/src/Scene/VulkanRender/SceneToRenderGraph.cpp`, `engine/src/Scene/VulkanRender/VulkanRender.cpp`, `engine/src/Scene/VulkanRender/VulkanRender.cppm`, `engine/src/Vulkan/BufferManager.cpp`, `engine/src/Vulkan/GraphicsPipeline.cpp`, `engine/src/Vulkan/TextureCache.cpp`, `engine/src/Vulkan/Check.hpp` | A refused shader or a full GPU costs one layer, not the whole scene |
 | 2027-01-01 | `engine/src/Scene/OfflineSession.cpp`, `engine/src/Scene/Particle/Particle.cppm`, `engine/src/Scene/Scene/Scene.cppm`, `engine/src/Scene/VulkanRender/Pass/CustomShaderPass.cpp`, `engine/src/Scene/VulkanRender/SceneToRenderGraph.cpp`, `engine/src/Scene/VulkanRender/UniformBuffer.cpp`, `engine/src/Scene/VulkanRender/UniformBuffer.cppm` | A layer with no picture, billions of particles or an empty value no longer ends the whole scene |

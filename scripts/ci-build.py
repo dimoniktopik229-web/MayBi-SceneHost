@@ -17,7 +17,7 @@ BUILD = ROOT / "build/maybi"
 DIST = ROOT / "dist/SceneHost"
 # version-corpus, effect-swap-gpu and offline-vulkan need Workshop files or a GPU.
 TESTS = ["core-tests", "parser-tests", "render-resource-tests", "scene-runtime-tests", "scene-parse-tests",
-         "script-runtime-tests", "shader-parse-tests", "media-tests"]
+         "script-runtime-tests", "shader-parse-tests", "media-tests", "frame-timer-tests"]
 # These read files of an installed Wallpaper Engine ("assets") or Workshop scenes ("workshop"), which
 # cannot be published. They run where a folder called assets stands in the repository root.
 NEED_WALLPAPER_ENGINE = [
