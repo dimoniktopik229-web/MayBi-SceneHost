@@ -677,6 +677,8 @@ struct FieldScript::Impl {
     // Per-script cursor-inside-bbox state used to edge-detect
     // cursorEnter / cursorLeave between frames.
     bool                                                          cursor_inside { false };
+    // Buttons pressed on this layer and still held: it gets the moves and the release, wherever they are.
+    uint32_t                                                      cursor_pressed_buttons { 0 };
     bool                                                          has_cursor_exports { false };
     Option<Arc<owe::SceneAnimationPlayback>>                      animation;
     std::unordered_map<std::string, std::vector<owe::SceneNode*>> asset_clone_queues;
@@ -4859,8 +4861,13 @@ void JsRuntime::TickAll(slice<owe::SceneAnimationEventDispatch> animation_events
     // the callbacks made this frame.
     const CursorWorld cursor      = CursorToWorld(m_impl->host.inputs);
     const bool        in_window   = m_impl->host.inputs.cursor_in_window;
-    const uint32_t    btn_pressed = m_impl->host.inputs.mouse_buttons_pressed;
-    const uint32_t    btn_release = m_impl->host.inputs.mouse_buttons_released;
+    constexpr uint32_t cursor_buttons = 0b111;
+    const uint32_t    btn_pressed = m_impl->host.inputs.mouse_buttons_pressed & cursor_buttons;
+    const uint32_t    btn_release = m_impl->host.inputs.mouse_buttons_released & cursor_buttons;
+    const uint32_t    held        = m_impl->host.inputs.mouse_buttons_down & cursor_buttons & ~btn_release;
+    bool capturing = false;
+    for (const auto& fs : m_impl->scripts)
+        capturing |= fs->m_impl->alive && fs->m_impl->node && (fs->m_impl->cursor_pressed_buttons & held) != 0;
     JSValue           ev_shared   = JS_UNDEFINED;
     auto              ensure_ev   = [&](int button) -> JSValue {
         if (! JS_IsUndefined(ev_shared)) JS_FreeValue(ctx, ev_shared);
@@ -4873,24 +4880,28 @@ void JsRuntime::TickAll(slice<owe::SceneAnimationEventDispatch> animation_events
         auto* I  = fs->m_impl.get();
         if (! I->alive || ! I->node || ! I->has_cursor_exports) continue;
         const bool now_inside = in_window && HitTestNode(I->node, cursor);
+        // While a button is held on a layer, the others neither light up nor follow the pointer.
+        const bool hover_changed = ! capturing && now_inside != I->cursor_inside;
+        const bool move = in_window && (capturing ? (I->cursor_pressed_buttons & held) != 0 : now_inside);
+        const auto pressed_here  = now_inside ? btn_pressed : 0u;
+        const auto released_here = now_inside ? btn_release : btn_release & I->cursor_pressed_buttons;
+        I->cursor_pressed_buttons = (I->cursor_pressed_buttons | pressed_here) & held;
+        if (! hover_changed && ! move && ! pressed_here && ! released_here) continue;
         BindFieldScriptContext(ctx, *I, m_impl->host.default_layer);
         m_impl->host.active_field_script = fs;
-        if (now_inside != I->cursor_inside) {
-            InvokeEventCallback(ctx,
-                                I->module_ns,
-                                now_inside ? "cursorEnter" : "cursorLeave",
-                                ensure_ev(-1),
-                                m_impl.get(),
-                                I->sha);
+        if (hover_changed) {
             I->cursor_inside = now_inside;
+            if (now_inside)
+                InvokeEventCallback(
+                    ctx, I->module_ns, "cursorEnter", ensure_ev(-1), m_impl.get(), I->sha);
         }
-        if (now_inside) {
+        if (move) {
             InvokeEventCallback(
                 ctx, I->module_ns, "cursorMove", ensure_ev(-1), m_impl.get(), I->sha);
         }
-        if (btn_pressed && now_inside) {
+        if (pressed_here) {
             for (int b = 0; b < 3; ++b) {
-                if (btn_pressed & (1u << b)) {
+                if (pressed_here & (1u << b)) {
                     InvokeEventCallback(
                         ctx, I->module_ns, "cursorDown", ensure_ev(b), m_impl.get(), I->sha);
                     InvokeEventCallback(
@@ -4898,14 +4909,16 @@ void JsRuntime::TickAll(slice<owe::SceneAnimationEventDispatch> animation_events
                 }
             }
         }
-        if (btn_release && now_inside) {
+        if (released_here) {
             for (int b = 0; b < 3; ++b) {
-                if (btn_release & (1u << b)) {
+                if (released_here & (1u << b)) {
                     InvokeEventCallback(
                         ctx, I->module_ns, "cursorUp", ensure_ev(b), m_impl.get(), I->sha);
                 }
             }
         }
+        if (hover_changed && ! now_inside)
+            InvokeEventCallback(ctx, I->module_ns, "cursorLeave", ensure_ev(-1), m_impl.get(), I->sha);
     }
     if (! JS_IsUndefined(ev_shared)) JS_FreeValue(ctx, ev_shared);
 

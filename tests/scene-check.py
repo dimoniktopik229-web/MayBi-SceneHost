@@ -658,6 +658,34 @@ def check_mouse_click(bench: Bench) -> None:
     expect_brightness(host, 1.0, "a click shorter than a frame")
 
 
+def check_mouse_drag(bench: Bench) -> None:
+    """A dragged layer keeps up with a pointer that jumps off it, and hears the button come up."""
+    scene = new_scene(bench.root)
+    plate = add_layer(bench.root, scene, "plate", (32, 32), "32 64 0", KEEP)
+    plate["origin"] = {"value": "32 64 0", "script": """
+        let held = false, x = 32;
+        export function cursorDown(event) { held = true; }
+        export function cursorMove(event) { if (held) x = event.worldPosition.x; }
+        export function cursorUp(event) { held = false; }
+        export function update(value) { value.x = x; return value; }"""}
+    host = bench.start(scene, live=True)
+    host.play(5)
+
+    def expect_plate(x: float, what: str) -> None:
+        frame = host.play(20)
+        seen = [at for at in (0.125, 0.375, 0.625, 0.875) if pixel(frame, at, 0.39) == (255, 255, 255)]
+        assert seen == [x], f"{what}: the plate is at {seen}, not {x}"
+    expect_plate(0.125, "at first")
+    host.send("mouse 0.125 0.5 1 1")
+    host.play(20)
+    host.send("mouse 0.625 0.5 1 1")
+    expect_plate(0.625, "after a jump")
+    host.send("mouse 0.625 0.5 1 0")
+    host.play(20)
+    host.send("mouse 0.875 0.5 1 0")
+    expect_plate(0.625, "after the button came up")
+
+
 def sound(first: int, frames: int) -> str:
     """A loud 200 Hz tone, the same on the left and on the right."""
     values = [round(26000 * math.sin(2 * math.pi * 200 * (first + i) / 48000)) for i in range(frames)]
