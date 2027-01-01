@@ -5,7 +5,7 @@ module;
 #include <limits>
 #include <rstd/macro.hpp>
 
-#include "vvk/macros.hpp"
+#include "Check.hpp"
 
 module wescene.vulkan;
 import wescene.core;
@@ -201,6 +201,12 @@ CreateImage(const Device& device, VkExtent3D extent, rstd::uint32_t miplevel, Vk
             .initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED,
         };
         image.extent = info.extent;
+        const auto largest = device.limits().maxImageDimension2D;
+        if (info.extent.width > largest || info.extent.height > largest) {
+            rstd_error("an image of {}x{} is larger than this GPU takes, {}",
+                       info.extent.width, info.extent.height, largest);
+            break;
+        }
         VmaAllocationCreateInfo vma_info {};
         vma_info.usage = mem_usage;
         VVK_CHECK_ACT(break,

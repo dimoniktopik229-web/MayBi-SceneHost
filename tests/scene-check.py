@@ -305,14 +305,15 @@ def new_scene(root: pathlib.Path, script: str = "", height: int = 128) -> dict:
 class Host:
     """Reads frames the way MayBi does: when nobody reads, the pipe fills up and the program waits."""
 
-    def __init__(self, command: list[str], root: pathlib.Path, wine: bool, live: bool, *extra: str):
+    def __init__(self, command: list[str], root: pathlib.Path, wine: bool, live: bool, *extra: str,
+                 env: dict[str, str] | None = None):
         def path(value: pathlib.Path) -> str:
             return "Z:" + str(value).replace("/", "\\") if wine else str(value)
         self.process = subprocess.Popen(
             [*command, "--scene", path(root / "scene.json"), "--assets", path(root), "--width", str(WIDTH),
              "--height", str(HEIGHT), "--fps", str(FPS), *(["--properties-stdin"] if live else []), *extra],
             stdin=subprocess.PIPE if live else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0, env={**os.environ, "MAYBI_SCENE_LIVE": "1"} if live else None)
+            bufsize=0, env={**os.environ, **(env or {}), **({"MAYBI_SCENE_LIVE": "1"} if live else {})})
         self.errors: list[str] = []
         threading.Thread(target=self._read_errors, daemon=True).start()
         self.requests: queue.Queue = queue.Queue()
@@ -401,9 +402,9 @@ class Bench:
     wine: bool
     root: pathlib.Path
 
-    def start(self, scene: dict, *extra: str, live: bool = False) -> Host:
+    def start(self, scene: dict, *extra: str, live: bool = False, env: dict[str, str] | None = None) -> Host:
         write_json(self.root / "scene.json", scene)
-        self.host = Host(self.command, self.root, self.wine, live, *extra)
+        self.host = Host(self.command, self.root, self.wine, live, *extra, env=env)
         return self.host
 
     host: Host | None = None
@@ -477,6 +478,48 @@ def check_corrupt_texture(bench: Bench) -> None:
         add_layer(bench.root, scene, name, (64, 64), "128 64 0", texture="cut-" + name)
         (bench.root / f"materials/cut-{name}.tex").write_bytes(data[:size])
     expect_base_layer(bench.start(scene).play(60))
+
+
+# The GPU says no: tests/gpu-faults.c stands between the program and the driver. Linux only.
+
+def faulty_gpu(folder: pathlib.Path, **faults: int) -> dict[str, str]:
+    subprocess.run(["cc", "-shared", "-fPIC", "-fvisibility=hidden", "-o", str(folder / "gpu-faults.so"),
+                    str(ROOT / "tests/gpu-faults.c")], check=True)
+    write_json(folder / "gpu-faults.json", {"file_format_version": "1.0.0", "layer": {
+        "name": "VK_LAYER_MAYBI_faults", "type": "GLOBAL", "library_path": str(folder / "gpu-faults.so"),
+        "api_version": "1.3.0", "implementation_version": "1", "description": "refuses calls"}})
+    before = lambda name: os.environ[name] + ":" if os.environ.get(name) else ""
+    return {"VK_LAYER_PATH": before("VK_LAYER_PATH") + str(folder),
+            "VK_INSTANCE_LAYERS": before("VK_INSTANCE_LAYERS") + "VK_LAYER_MAYBI_faults",
+            **{name: str(number) for name, number in faults.items()}}
+
+
+def check_gpu_refuses_shader(bench: Bench) -> None:
+    """The driver can't take the shader of the second layer: the first one plays on."""
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "second", (64, 64), "128 64 0")
+    host = bench.start(scene, env=faulty_gpu(bench.root, FAIL_PIPELINE=2))
+    expect_base_layer(host.play(30))
+    host.expect_line("MayBi live: part of the scene has errors, the rest keeps playing")
+
+
+def check_gpu_has_no_room(bench: Bench) -> None:
+    """No video memory for one picture: its layer is clear, the others play on."""
+    for fault in range(1, 12):
+        scene = new_scene(bench.root)
+        write_white_texture(bench.root / "materials/plain.tex")
+        add_layer(bench.root, scene, "second", (64, 64), "128 64 0", texture="plain")
+        host = bench.start(scene, env=faulty_gpu(bench.root, FAIL_IMAGE=fault))
+        time.sleep(0.5)
+        if host.process.poll() is not None:
+            # An image of the program itself: nothing to play with, but a plain exit and not a crash.
+            assert host.process.returncode == 1, f"image {fault} ended it with code {host.process.returncode}"
+            continue
+        frame = host.play(10)
+        if any("no room on the GPU for texture plain" in line for line in host.errors):
+            return expect_base_layer(frame)
+        host.close()
+    raise AssertionError("the picture of the second layer never met a full GPU")
 
 
 def check_missing_sound(bench: Bench) -> None:
@@ -1028,6 +1071,8 @@ def main() -> int:
         subprocess.run([*command, "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
     checks = {name[6:].replace("_", "-"): function for name, function in globals().items()
               if name.startswith("check_")}
+    if not options.wine:
+        checks = {name: function for name, function in checks.items() if not name.startswith("gpu-")}
     failed = []
     for name in options.checks or checks:
         started = time.monotonic()

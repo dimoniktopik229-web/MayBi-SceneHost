@@ -554,6 +554,10 @@ auto CustomShaderPass::globalDescriptorBufferUses(const PreparedPassResources& r
     return Ok(rstd::move(uses));
 }
 
+owe::SceneNode* CustomShaderPass::sceneNode() const {
+    return m_desc.node.is_some() ? (*m_desc.node).as_mut_ptr().as_raw_ptr() : nullptr;
+}
+
 Option<owe::RenderItemId> CustomShaderPass::renderItemId() const {
     if (! m_desc.render_item.Valid()) return None();
     return Some<owe::RenderItemId>(m_desc.render_item);

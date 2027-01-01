@@ -807,7 +807,7 @@ static void EmitSceneNode(SceneNode* node, std::string_view inherited_output,
     const bool       elidable = !forced &&
         (!selected || scene.IsLayerElidable(WallpaperLayerId { .value = layer_id }));
     const bool       linked   = link_source.is_some() && linked_ids.contains(link_source->value);
-    bool             emit     = true;
+    bool             emit     = ! (extra.selection != nullptr && extra.selection->refused(capture_owner));
     std::string      link_output;
     std::string_view node_output = inherited_output;
 

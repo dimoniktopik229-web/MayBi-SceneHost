@@ -194,6 +194,8 @@ struct RenderProgram {
     bool                                                    texture_only_prepare { false };
     bool                                                    scopes_dirty { true };
     bool                                                    loaded { false };
+    // Whose pass could not be prepared, when that is why the program is not loaded.
+    SceneNode*                                              refused_node { nullptr };
     // 上一帧画阴影图时全部写入 pass 的输入指纹；None = 上一帧没画或无法判定。
     Option<u64>                                             last_shadow_signature;
     rstd::vec::Vec<Option<u64>>                             last_scope_signatures;
@@ -721,6 +723,7 @@ struct RenderProgram {
                       resource::ResourcePlanSections  sections = resource::ResourcePlanAll)
         -> RenderProgramPrepareStatus {
         loaded            = false;
+        refused_node      = nullptr;
         resource_prepare_session = rstd::None();
         if (rr.shader_reflection_cache.is_none()) {
             rstd_error("shader artifact compiler unavailable");
@@ -847,6 +850,7 @@ struct RenderProgram {
                 record.prepareIfNeeded(*pass, scene, device, prepare_context);
                 if (!pass->prepared()) {
                     rstd_error("prepare pass failed for {}", record.pass_name);
+                    refused_node = pass->sceneNode();
                     return false;
                 }
                 if (needs_prepare) record.resources = pass->resourceUses();

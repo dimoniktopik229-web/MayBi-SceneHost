@@ -132,6 +132,12 @@ struct RenderLayerSelection {
     std::vector<std::int32_t> include_layers;
     bool transparent_background { false };
     bool include_postprocessing { true };
+    // Layers the GPU refused to draw: left out so that the rest of the scene plays on.
+    std::vector<std::int32_t> refused_layers;
+
+    bool refused(std::int32_t id) const {
+        return std::find(refused_layers.begin(), refused_layers.end(), id) != refused_layers.end();
+    }
 
     bool contains(std::int32_t id) const {
         return !enabled || id < 0 ||
@@ -265,6 +271,8 @@ public:
                              PassInvalidationFlags);
     std::vector<PreparedPassDiagnostic> preparedPassDiagnostics() const;
     std::optional<std::string> firstUnpreparedPass() const;
+    // The node whose pass the GPU refused, if that is what keeps the program from drawing.
+    SceneNode* refusedNode() const;
     // Finish queued GPU work before mutating resources it may still reference.
     std::string finishPendingFrame();
     // Free buffer generations no longer referenced by prepared work.
