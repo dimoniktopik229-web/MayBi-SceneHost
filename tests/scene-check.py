@@ -510,12 +510,13 @@ def check_gpu_has_no_room(bench: Bench) -> None:
         write_white_texture(bench.root / "materials/plain.tex")
         add_layer(bench.root, scene, "second", (64, 64), "128 64 0", texture="plain")
         host = bench.start(scene, env=faulty_gpu(bench.root, FAIL_IMAGE=fault))
-        time.sleep(0.5)
-        if host.process.poll() is not None:
+        try:
+            frame = host.play(10)
+        except AssertionError:
             # An image of the program itself: nothing to play with, but a plain exit and not a crash.
-            assert host.process.returncode == 1, f"image {fault} ended it with code {host.process.returncode}"
+            if host.process.poll() != 1:
+                raise
             continue
-        frame = host.play(10)
         if any("no room on the GPU for texture plain" in line for line in host.errors):
             return expect_base_layer(frame)
         host.close()
@@ -921,6 +922,24 @@ def check_combo_in_formula(bench: Bench) -> None:
         '// [COMBO] {"combo":"EXTRA","default":0,"require":{"MAIN":1}}\n' +
         FRAGMENT.replace("c * g_Alpha", "c * g_Alpha * (1.0 - float(EXTRA))"), encoding="utf-8")
     expect_base_layer(bench.start(scene).play(10))
+
+
+def check_layers_come_and_go(bench: Bench) -> None:
+    """A script makes a layer, spoils it, destroys it and makes the next one, which is as good as new."""
+    scene = new_scene(bench.root, """
+        let layer = null, n = 0;
+        export function update(value) {
+            if (layer) { layer.alpha = 0; layer.scale = new Vec3(3, 3, 3); thisScene.destroyLayer(layer); }
+            const x = 32 + 96 * (n++ % 3);
+            layer = thisScene.createLayer({ image: 'models/plate.json', origin: new Vec3(x, 96, 0) });
+            return value;
+        }""")
+    add_layer(bench.root, scene, "plate", (32, 32), "32 32 0", KEEP)
+    host = bench.start(scene)
+    for number in range(60):
+        frame = host.play(1)
+        seen = [all(channel > 250 for channel in pixel(frame, x, 0.25)) for x in (0.125, 0.5, 0.875)]
+        assert seen == [number % 3 == place for place in range(3)], f"frame {number} shows plates at {seen}"
 
 
 def check_particles_from_script(bench: Bench) -> None:

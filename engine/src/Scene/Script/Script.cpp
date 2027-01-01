@@ -593,6 +593,13 @@ struct EngineHostState {
     };
     HashMap<owe::SceneNode*, ImageAlignmentHook> image_alignment_hooks;
     HashMap<owe::SceneNode*, NJson>              initial_layer_configs;
+    // Layers that may be given out again, see __wwLayerKey.
+    struct ReusableLayer {
+        std::string key;
+        JSValue     state { JS_UNDEFINED };
+    };
+    std::unordered_map<owe::SceneNode*, ReusableLayer>            reusable_layers;
+    std::unordered_map<std::string, std::vector<owe::SceneNode*>> free_layers;
     struct AnimationLayerBinding {
         owe::SceneNode* node;
         Arc<owe::PuppetLayer> layer;
@@ -1787,6 +1794,34 @@ globalThis.__wwSerializeLayerConfig = function(config) {
       return value.toString();
     return value;
   });
+};
+
+// --- layers made from a configuration and destroyed ---------------------------
+// A scene that keeps making and destroying layers would grow without end, as the engine can only hide
+// a layer. A plain picture or text is given out again to the next configuration that differs in place
+// only. Layers with effects, scripts or settings are not: too much of them may have changed.
+globalThis.__wwLayerKey = function(text) {
+    const config = JSON.parse(text);
+    if (config === null || typeof config !== 'object' || !(config.image || 'text' in config)) return '';
+    for (const key in config)
+        if (config[key] !== null && typeof config[key] === 'object') return '';
+    delete config.origin; delete config.scale;
+    return JSON.stringify(config);
+};
+globalThis.__wwLayerState = function(layer, text) {
+    const state = {}, keys = ['origin', 'scale', 'angles', 'parallaxDepth', 'color', 'alpha', 'brightness',
+                              'alignment', 'perspective'];
+    if ('text' in JSON.parse(text)) keys.push('text', 'pointsize', 'horizontalalign', 'verticalalign');
+    for (const key of keys) state[key] = layer[key];
+    return state;
+};
+globalThis.__wwResetLayer = function(layer, state, text) {
+    const config = JSON.parse(text), place = { origin: 0, scale: 1 };
+    for (const key in state) {
+        const value = key in place ? config[key] ?? place[key] : state[key];
+        layer[key] = key in place ? new Vec3(...String(value).trim().split(/\s+/).map(Number)) : value;
+    }
+    return config.visible !== false;
 };
 
 // --- thisLayer / thisScene stub ---------------------------------------------
@@ -3208,6 +3243,33 @@ JSValue NodeSceneSetCameraTransforms(JSContext* ctx, JSValueConst, int argc, JSV
     return JS_UNDEFINED;
 }
 
+// Calls a helper of the script prelude and frees the arguments.
+JSValue CallLayerHelperValue(JSContext* ctx, const char* name, std::vector<JSValue> arguments) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue helper = JS_GetPropertyStr(ctx, global, name);
+    JSValue result = JS_Call(ctx, helper, global, static_cast<int>(arguments.size()), arguments.data());
+    JS_FreeValue(ctx, helper);
+    JS_FreeValue(ctx, global);
+    for (auto argument : arguments) JS_FreeValue(ctx, argument);
+    if (JS_IsException(result)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNDEFINED;
+    }
+    return result;
+}
+
+std::string CallLayerHelper(JSContext* ctx, const char* name, std::vector<JSValue> arguments) {
+    JSValue     result = CallLayerHelperValue(ctx, name, std::move(arguments));
+    std::string text;
+    if (! JS_IsUndefined(result))
+        if (const char* value = JS_ToCString(ctx, result)) {
+            text = value;
+            JS_FreeCString(ctx, value);
+        }
+    JS_FreeValue(ctx, result);
+    return text;
+}
+
 JSValue NodeSceneCreateLayer(JSContext* ctx, JSValueConst /*this_val*/, int argc,
                              JSValueConst* argv) {
     auto* host = static_cast<EngineHostState*>(JS_GetContextOpaque(ctx));
@@ -3225,6 +3287,9 @@ JSValue NodeSceneCreateLayer(JSContext* ctx, JSValueConst /*this_val*/, int argc
     } restore { ctx, host, fs };
 
     owe::SceneNode* node = nullptr;
+    std::string     config_text;
+    std::string     config_key;
+    bool            reused = false;
     if (argc > 0 && ! JS_IsObject(argv[0])) {
         const char* asset = JS_ToCString(ctx, argv[0]);
         if (asset) {
@@ -3271,6 +3336,17 @@ JSValue NodeSceneCreateLayer(JSContext* ctx, JSValueConst /*this_val*/, int argc
                 return JS_ThrowTypeError(ctx, "createLayer configuration is not serializable");
         }
         if (config.is_some()) {
+            config_text = Dump(*config);
+            config_key  = CallLayerHelper(ctx, "__wwLayerKey", { JS_NewString(ctx, config_text.c_str()) });
+            if (auto free = host->free_layers.find(config_key);
+                ! config_key.empty() && free != host->free_layers.end() && ! free->second.empty()) {
+                node = free->second.back();
+                free->second.pop_back();
+                reused = true;
+                (void)host->initial_layer_configs.insert(node, NJson(*config));
+            }
+        }
+        if (config.is_some() && node == nullptr) {
             auto initial = *config;
             auto created = (**host->layer_config_factory)(fs->m_impl->node, rstd::move(*config));
             if (created.is_some()) {
@@ -3297,7 +3373,24 @@ JSValue NodeSceneCreateLayer(JSContext* ctx, JSValueConst /*this_val*/, int argc
         if (! JS_IsUndefined(perspective)) node->SetPerspective(JS_ToBool(ctx, perspective) != 0);
         JS_FreeValue(ctx, perspective);
     }
-    return WrapLayerNode(ctx, node);
+    JSValue layer = WrapLayerNode(ctx, node);
+    if (config_key.empty() || JS_IsException(layer)) return layer;
+    auto& reusable = host->reusable_layers[node];
+    if (reused) {
+        const auto shown = CallLayerHelper(ctx, "__wwResetLayer",
+            { JS_DupValue(ctx, layer), JS_DupValue(ctx, reusable.state), JS_NewString(ctx, config_text.c_str()) });
+        if (host->scene) {
+            (void)host->scene->SetNodeVisible(*node, shown == "true");
+            // A new layer stands above the others.
+            if (auto* parent = node->Parent(); parent != nullptr && ! parent->GetChildren().is_empty())
+                (void)host->scene->SortLayer(*node, parent->GetChildren().len() - usize(1));
+        }
+    } else {
+        reusable.key   = config_key;
+        reusable.state = CallLayerHelperValue(ctx, "__wwLayerState",
+            { JS_DupValue(ctx, layer), JS_NewString(ctx, config_text.c_str()) });
+    }
+    return layer;
 }
 
 JSValue NodeSceneDestroyLayer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -3310,7 +3403,13 @@ JSValue NodeSceneDestroyLayer(JSContext* ctx, JSValueConst this_val, int argc, J
     else
         n->SetVisible(false);
     n->Stop();
-    if (host) RemovePublicLayer(*host, n);
+    if (host) {
+        RemovePublicLayer(*host, n);
+        if (auto it = host->reusable_layers.find(n); it != host->reusable_layers.end()) {
+            auto& free = host->free_layers[it->second.key];
+            if (std::find(free.begin(), free.end(), n) == free.end()) free.push_back(n);
+        }
+    }
     auto* fs = host ? host->active_field_script : nullptr;
     if (fs) {
         auto key_it = fs->m_impl->clone_asset_keys.find(n);
@@ -4524,6 +4623,8 @@ JsRuntime::~JsRuntime() {
         if (! JS_IsUndefined(d.fn)) JS_FreeValue(m_impl->ctx, d.fn);
     }
     m_impl->host.deferred.clear();
+    for (auto& [node, layer] : m_impl->host.reusable_layers) JS_FreeValue(m_impl->ctx, layer.state);
+    m_impl->host.reusable_layers.clear();
     const auto& atoms = m_impl->host.atoms;
     if (m_impl->ctx) {
         for (auto atom : { atoms.x, atoms.y, atoms.z, atoms.w, atoms.r, atoms.g, atoms.b,
