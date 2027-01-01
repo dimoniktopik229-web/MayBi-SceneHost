@@ -510,12 +510,13 @@ def check_gpu_has_no_room(bench: Bench) -> None:
         write_white_texture(bench.root / "materials/plain.tex")
         add_layer(bench.root, scene, "second", (64, 64), "128 64 0", texture="plain")
         host = bench.start(scene, env=faulty_gpu(bench.root, FAIL_IMAGE=fault))
-        time.sleep(0.5)
-        if host.process.poll() is not None:
+        try:
+            frame = host.play(10)
+        except AssertionError:
             # An image of the program itself: nothing to play with, but a plain exit and not a crash.
-            assert host.process.returncode == 1, f"image {fault} ended it with code {host.process.returncode}"
+            if host.process.poll() != 1:
+                raise
             continue
-        frame = host.play(10)
         if any("no room on the GPU for texture plain" in line for line in host.errors):
             return expect_base_layer(frame)
         host.close()
