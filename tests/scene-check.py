@@ -923,6 +923,24 @@ def check_combo_in_formula(bench: Bench) -> None:
     expect_base_layer(bench.start(scene).play(10))
 
 
+def check_layers_come_and_go(bench: Bench) -> None:
+    """A script makes a layer, spoils it, destroys it and makes the next one, which is as good as new."""
+    scene = new_scene(bench.root, """
+        let layer = null, n = 0;
+        export function update(value) {
+            if (layer) { layer.alpha = 0; layer.scale = new Vec3(3, 3, 3); thisScene.destroyLayer(layer); }
+            const x = 32 + 96 * (n++ % 3);
+            layer = thisScene.createLayer({ image: 'models/plate.json', origin: new Vec3(x, 96, 0) });
+            return value;
+        }""")
+    add_layer(bench.root, scene, "plate", (32, 32), "32 32 0", KEEP)
+    host = bench.start(scene)
+    for number in range(60):
+        frame = host.play(1)
+        seen = [all(channel > 250 for channel in pixel(frame, x, 0.25)) for x in (0.125, 0.5, 0.875)]
+        assert seen == [number % 3 == place for place in range(3)], f"frame {number} shows plates at {seen}"
+
+
 def check_particles_from_script(bench: Bench) -> None:
     """A script lets out particles of a system that gives none by itself."""
     scene = new_scene(bench.root)
