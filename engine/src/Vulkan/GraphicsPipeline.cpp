@@ -38,7 +38,10 @@ inline Option<vvk::ShaderModule> CreateShaderModule(const vvk::Device& device, S
         .pCode    = data.data(),
     };
     vvk::ShaderModule sm;
-    VVK_CHECK_ACT(return None(), device.CreateShaderModule(ci, sm));
+    if (const VkResult result = device.CreateShaderModule(ci, sm); result != VK_SUCCESS) {
+        rstd_error("the driver refuses a shader: {}", vvk::ToString(result));
+        return None();
+    }
     return Some(rstd::move(sm));
 }
 
@@ -209,6 +212,8 @@ bool GraphicsPipeline::create(const Device& device, VkRenderPass pass, VkPipelin
         if (auto opt = CreateShaderModule(device.handle(), *spv); opt.is_some()) {
             shader_modules.emplace_back(rstd::move(opt).unwrap());
             info.module = *shader_modules.back();
+        } else {
+            return false;
         }
 
         shaderStages.push_back(info);
@@ -246,8 +251,13 @@ bool GraphicsPipeline::create(const Device& device, VkRenderPass pass, VkPipelin
     // 与 vvk::Device::CreateGraphicsPipeline 相同，只是带上设备的 VkPipelineCache（没有时为空句柄）。
     const auto& dld    = device.handle().Dispatch();
     VkPipeline  object = VK_NULL_HANDLE;
-    VVK_CHECK_BOOL_RE(
-        dld.vkCreateGraphicsPipelines(*device.handle(), device.pipeline_cache(), 1, &create, nullptr, &object));
+    // One layer's shader the driver can't take is that layer's trouble, not the whole program's.
+    if (const VkResult result = dld.vkCreateGraphicsPipelines(
+            *device.handle(), device.pipeline_cache(), 1, &create, nullptr, &object);
+        result != VK_SUCCESS) {
+        rstd_error("the driver refuses a pipeline: {}", vvk::ToString(result));
+        return false;
+    }
     pipeline.handle = vvk::Pipeline(object, *device.handle(), dld);
     return true;
 }

@@ -360,6 +360,7 @@ public:
         return {};
     }
     virtual Option<RenderItemId>        renderItemId() const { return None(); }
+    virtual SceneNode*                  sceneNode() const { return nullptr; }
     virtual Option<PipelineCacheKey>    pipelineCacheKey() const { return None(); }
     virtual bool                        pipelineCacheHit() const { return false; }
     virtual u64                         pipelineCacheObservedCount() const { return u64(); }

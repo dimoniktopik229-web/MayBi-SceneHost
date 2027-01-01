@@ -72,5 +72,5 @@ jobs:
           path: dist/SceneHost
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends wine64 libvulkan1 mesa-vulkan-drivers xvfb
+          sudo apt-get install -y --no-install-recommends wine64 libvulkan-dev mesa-vulkan-drivers xvfb
       - run: xvfb-run -a python3 tests/scene-check.py --wine /usr/lib/wine/wine64

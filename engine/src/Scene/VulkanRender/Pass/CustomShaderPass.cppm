@@ -138,6 +138,7 @@ public:
     auto staticReuseInfo(const resource_registry::PreparedResourceTable&,
                          slice<const UniformBufferUpdate*>) const -> StaticPassReuseInfo override;
     Option<RenderItemId>                      renderItemId() const override;
+    SceneNode*                                sceneNode() const override;
     Option<PipelineCacheKey>                  pipelineCacheKey() const override;
     bool                                      pipelineCacheHit() const override;
     u64                                       pipelineCacheObservedCount() const override;

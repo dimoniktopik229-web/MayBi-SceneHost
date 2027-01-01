@@ -202,6 +202,7 @@ struct OfflineSession::Impl {
     bool         draw(const FrameClock&, const FrameProfile&);
     void         advance(const FrameClock&);
     void         applyMediaStatus(const MediaStatus&);
+    void leaveOutRefusedLayer();
     void rebuildRenderGraph(vulkan::RenderGraphResourceRetention retention, bool evict_meshes);
     void consumeDirtyEventsCoveredByGraphRebuild();
     void refreshPreparedRenderTargetDirtyEvents();
@@ -472,6 +473,7 @@ bool OfflineSession::Impl::draw(const FrameClock& clock, const FrameProfile& pro
     const auto resources_finished = m_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (m_services.failed) return false;
+    leaveOutRefusedLayer();
     m_cpu_frame = m_render->drawFrameCpu(*m_scene, reads, raster);
     if (m_profile) {
         m_cpu_frame.cpu_scene_ms = std::chrono::duration<double,std::milli>(profile.scene_finished-profile.scene_started).count();
@@ -522,6 +524,23 @@ void OfflineSession::Impl::rebuildRenderGraph(vulkan::RenderGraphResourceRetenti
     m_render->compileRenderGraph(*m_scene, **m_rg, m_render_scene);
     consumeDirtyEventsCoveredByGraphRebuild();
     (void)m_scene->ConsumeRenderGraphDirty();
+    leaveOutRefusedLayer();
+}
+
+// The driver may refuse one layer's shader. That layer goes, the others keep playing.
+void OfflineSession::Impl::leaveOutRefusedLayer() {
+    auto*        refused = m_render->refusedNode();
+    std::int32_t layer   = -1;
+    for (const auto* node = refused; node != nullptr && layer < 0; node = node->Parent()) {
+        const auto generator = node->GeneratorIdentity();
+        const auto wallpaper = node->WallpaperIdentity();
+        if (generator.is_some()) layer = generator->value.to_primitive();
+        else if (wallpaper.is_some()) layer = wallpaper->value.to_primitive();
+    }
+    if (layer < 0 || m_layers.refused(layer)) return;
+    rstd_error("the GPU refused layer {}, the scene plays without it", layer);
+    m_layers.refused_layers.push_back(layer);
+    rebuildRenderGraph(vulkan::RenderGraphResourceRetention::KeepSceneTextures, false);
 }
 
 void OfflineSession::Impl::consumeDirtyEventsCoveredByGraphRebuild() {

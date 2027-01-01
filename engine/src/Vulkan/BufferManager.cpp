@@ -1,7 +1,7 @@
 module;
 
 #include <rstd/macro.hpp>
-#include "vvk/macros.hpp"
+#include "Check.hpp"
 
 module wescene.vulkan;
 
@@ -927,17 +927,49 @@ void ImageUploadManager::Trim() {
                                 m_impl->upload_blocks.end());
 }
 
+// What a layer shows when the GPU has no room for its picture: nothing, and the scene plays on.
+static void MakeTransparentPixel(const Image& image, Image& pixel) {
+    pixel.key              = image.key;
+    pixel.header.width     = 1;
+    pixel.header.height    = 1;
+    pixel.header.mapWidth  = 1;
+    pixel.header.mapHeight = 1;
+    pixel.header.format    = TextureFormat::RGBA8;
+    pixel.header.type      = ImageType::PNG;
+    pixel.header.count     = 1;
+    pixel.header.sample    = image.header.sample;
+    pixel.slots.resize(1);
+    auto& slot = pixel.slots[0];
+    slot.width = slot.height = 1;
+    slot.mipmaps.resize(1);
+    auto& mipmap = slot.mipmaps[0];
+    mipmap.width = mipmap.height = 1;
+    mipmap.size                  = isize(4);
+    mipmap.data = ImageDataPtr(new uint8_t[4] {}, [](uint8_t* data) { delete[] data; });
+}
+
 auto ImagePrepareContext::CreateImportedTexture(
     ref<Image> image, Option<rstd::sync::Arc<VideoPlaybackState>> playback)
     -> Option<PreparedImageAllocation> {
-    auto allocation = m_textures.AllocateImportedTexture(*image, rstd::move(playback));
+    auto         allocation = m_textures.AllocateImportedTexture(*image, rstd::move(playback));
+    const Image* pixels     = rstd::addressof(*image);
+    Image        nothing;
+    if (allocation.is_none() && image->header.type != ImageType::VIDEO) {
+        rstd_error("no room on the GPU for texture {} ({}x{}), its layer stays transparent",
+                   image->key,
+                   image->header.width,
+                   image->header.height);
+        MakeTransparentPixel(*image, nothing);
+        pixels     = &nothing;
+        allocation = m_textures.AllocateImportedTexture(nothing, None());
+    }
     if (allocation.is_none()) return None();
     if (image->header.type == ImageType::VIDEO) {
         return Some(PreparedImageAllocation {
             .allocation = rstd::move(*allocation),
         });
     }
-    auto ticket = m_uploads.QueueWrite(allocation->clone(), *image);
+    auto ticket = m_uploads.QueueWrite(allocation->clone(), *pixels);
     if (ticket.is_none()) return None();
     return Some(PreparedImageAllocation {
         .allocation = rstd::move(*allocation),

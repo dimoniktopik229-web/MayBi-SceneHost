@@ -1,7 +1,7 @@
 module;
 #include <rstd/macro.hpp>
 
-#include "vvk/macros.hpp"
+#include "../../Vulkan/Check.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -613,6 +613,9 @@ std::vector<PreparedPassDiagnostic> VulkanRender::preparedPassDiagnostics() cons
 }
 std::optional<std::string> VulkanRender::firstUnpreparedPass() const {
     return pImpl->m_program.firstUnpreparedPass();
+}
+owe::SceneNode* VulkanRender::refusedNode() const {
+    return pImpl->m_program.loaded ? nullptr : pImpl->m_program.refused_node;
 }
 std::string VulkanRender::finishPendingFrame() { return pImpl->finishPendingFrame(); }
 void VulkanRender::evictUnusedMeshes() {
