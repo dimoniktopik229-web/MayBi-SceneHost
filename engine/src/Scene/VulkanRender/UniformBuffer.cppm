@@ -28,6 +28,7 @@ struct UniformSlot {
     ShaderMatrixMajor   matrix_major { ShaderMatrixMajor::None };
     u32                 array_stride {};
     rstd::vec::Vec<u32> array_dimensions;
+    mutable bool        refused { false };
 
     usize LogicalFloatElements() const {
         if (scalar_kind == ShaderScalarKind::Unknown) return size / usize(sizeof(float));

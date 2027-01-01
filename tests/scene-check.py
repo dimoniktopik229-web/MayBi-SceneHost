@@ -429,6 +429,25 @@ def check_missing_texture(bench: Bench) -> None:
     expect_base_layer(bench.start(scene).play(30))
 
 
+def leave_without_texture(root: pathlib.Path, name: str, **more: object) -> None:
+    path = root / f"materials/{name}.json"
+    material = json.loads(path.read_text())
+    del material["passes"][0]["textures"]
+    material["passes"][0].update(more)
+    write_json(path, material)
+
+
+def check_layer_without_texture(bench: Bench) -> None:
+    """A shader reads a texture its material names none for: it gets zeros, and the scene plays on."""
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "second", (64, 64), "128 64 0", KEEP.replace(
+        "= texSample2D(g_Texture0, v_TexCoord)", "= vec4(1.0) - texSample2D(g_Texture0, v_TexCoord)"))
+    leave_without_texture(bench.root, "second")
+    frame = bench.start(scene).play(30)
+    expect_base_layer(frame)
+    assert pixel(frame, 0.5, 0.5) == (255, 255, 255), f"it read {pixel(frame, 0.5, 0.5)} instead of zeros"
+
+
 # One broken layer: the others must keep playing.
 
 def check_broken_shader(bench: Bench) -> None:
@@ -682,6 +701,25 @@ def check_cover_on_layer(bench: Bench) -> None:
     expect_base_layer(host.play(20))
 
 
+def check_cover_only_layer(bench: Bench) -> None:
+    """A layer made for the song's cover and nothing else, before, during and after the song."""
+    scene = new_scene(bench.root)
+    add_layer(bench.root, scene, "cover", (64, 64), "128 64 0", KEEP.replace(
+        "gl_FragColor", "gl_FragColor.a = 1.0; gl_FragColor.rgb").replace("v_TexCoord);", "v_TexCoord).rgb;"))
+    leave_without_texture(bench.root, "cover", usertextures=[{"type": "system", "name": "$mediaThumbnail"}])
+    host = bench.start(scene, live=True)
+    frame = host.play(5)
+    expect_base_layer(frame)
+    assert pixel(frame, 0.5, 0.5) == (0, 0, 0), f"before any song it shows {pixel(frame, 0.5, 0.5)}"
+    host.send(cover(200))
+    frame = host.play(30)
+    assert pixel(frame, 0.5, 0.5) == (0, 0, 200), f"the cover looks like {pixel(frame, 0.5, 0.5)}"
+    host.send("cover none")
+    frame = host.play(30)
+    expect_base_layer(frame)
+    assert pixel(frame, 0.5, 0.5) == (0, 0, 0), f"after the song it shows {pixel(frame, 0.5, 0.5)}"
+
+
 def check_blend_after_effect(bench: Bench) -> None:
     """A half dark layer that multiplies the picture under it darkens it by half, not to a quarter."""
     scene = new_scene(bench.root)
@@ -783,6 +821,14 @@ def check_particles_picture_strip(bench: Bench) -> None:
     assert seen == (120, 72, 136, 56), f"the particle stands at {seen}"
 
 
+def check_particles_too_many(bench: Bench) -> None:
+    """A system that asks for four billion particles at once gets as many as it may have."""
+    scene = new_scene(bench.root)
+    add_particles(bench.root, scene, {"instantaneous": 4294967295})
+    seen = black_box(bench.start(scene).play(5))
+    assert seen == (120, 72, 136, 56), f"the particles stand at {seen}"
+
+
 DIMMED = """uniform sampler2D g_Texture0; // {"hidden":true}
 uniform float u_Power; // {"material":"strength","default":1.0}
 varying vec2 v_TexCoord;
@@ -815,6 +861,13 @@ def check_effect_value_and_setting(bench: Bench) -> None:
     host.send('{"strength": 0.0}')
     seen = pixel(host.play(20), 0.05, 0.1)
     assert all(abs(channel - 128) < 6 for channel in seen), f"half of white looks like {seen}"
+
+
+def check_effect_value_left_empty(bench: Bench) -> None:
+    """An effect with an empty value reads zero there, and the scene plays on."""
+    scene = dimmed_scene(bench, {"strength": []})
+    seen = pixel(bench.start(scene).play(10), 0.1, 0.2)
+    assert seen == (0, 0, 0), f"with a strength of nothing the layer looks like {seen}"
 
 
 def check_combo_in_formula(bench: Bench) -> None:

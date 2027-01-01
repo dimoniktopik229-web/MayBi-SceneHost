@@ -190,6 +190,8 @@ struct OfflineSession::Impl {
     FrameClock   offlineClock(uint64_t index) const;
     array<float, 2> pointerInScene(array<float, 2> pointer) const;
     void         syncClock(double now_ms, double utc_offset_ms);
+    void         registerPicture(const std::string& name, uint32_t width, uint32_t height,
+                                 const std::vector<uint8_t>& rgba);
     std::string  registerMediaCover(uint32_t width, uint32_t height, const std::vector<uint8_t>& bgra);
     void         loadScene(const vulkan::DeviceCapabilities&);
     void         installScene(Box<Scene>, Arc<UniformRuntimeInput>);
@@ -605,6 +607,7 @@ void OfflineSession::Impl::installScene(Box<Scene> scene, Arc<UniformRuntimeInpu
     m_scene               = m_scene_owner->get();
     m_uniform_input       = m_uniform_input_owner->as_ptr().as_raw_ptr();
     m_scene_audio_response.end();
+    registerPicture(std::string(kSceneNoTexture), 1, 1, std::vector<uint8_t>(4, 0));
     rebuildRenderGraph(
         vulkan::RenderGraphResourceRetention::ReleaseSceneTextures, true);
 }
@@ -656,7 +659,20 @@ std::string OfflineSession::Impl::registerMediaCover(uint32_t width, uint32_t he
                                                       const std::vector<uint8_t>& bgra) {
     // Current and previous cover are on screen together, so names go round and memory stays bounded.
     const std::string name = "maybi/cover-" + std::to_string(m_media_covers++ % 4);
-    const auto        key  = rstd::cppstd::as_str(name).unwrap();
+    std::vector<uint8_t> rgba(bgra.size());
+    for (std::size_t at = 0; at + 4 <= bgra.size(); at += 4) {
+        rgba[at]     = bgra[at + 2];
+        rgba[at + 1] = bgra[at + 1];
+        rgba[at + 2] = bgra[at];
+        rgba[at + 3] = bgra[at + 3];
+    }
+    registerPicture(name, width, height, rgba);
+    return name;
+}
+
+void OfflineSession::Impl::registerPicture(const std::string& name, uint32_t width, uint32_t height,
+                                           const std::vector<uint8_t>& rgba) {
+    const auto key         = rstd::cppstd::as_str(name).unwrap();
     auto  image            = Arc<Image>::make();
     image->key             = name;
     auto& header           = image->header;
@@ -677,14 +693,9 @@ std::string OfflineSession::Impl::registerMediaCover(uint32_t width, uint32_t he
     auto& mipmap  = slot.mipmaps[0];
     mipmap.width  = header.width;
     mipmap.height = header.height;
-    mipmap.size   = isize(static_cast<std::ptrdiff_t>(bgra.size()));
-    auto* pixels  = new uint8_t[bgra.size()];
-    for (std::size_t at = 0; at + 4 <= bgra.size(); at += 4) {
-        pixels[at]     = bgra[at + 2];
-        pixels[at + 1] = bgra[at + 1];
-        pixels[at + 2] = bgra[at];
-        pixels[at + 3] = bgra[at + 3];
-    }
+    mipmap.size   = isize(static_cast<std::ptrdiff_t>(rgba.size()));
+    auto* pixels  = new uint8_t[rgba.size()];
+    std::copy(rgba.begin(), rgba.end(), pixels);
     mipmap.data = ImageDataPtr(pixels, [](uint8_t* data) { delete[] data; });
 
     SceneTexture texture;
@@ -692,7 +703,6 @@ std::string OfflineSession::Impl::registerMediaCover(uint32_t width, uint32_t he
     texture.sample = header.sample;
     m_scene->RegisterTexture(String::make(key), rstd::move(texture));
     m_scene->RegisterRuntimeImage(String::make(key), rstd::move(image));
-    return name;
 }
 
 void OfflineSession::Impl::loadScene(const vulkan::DeviceCapabilities& capabilities) {

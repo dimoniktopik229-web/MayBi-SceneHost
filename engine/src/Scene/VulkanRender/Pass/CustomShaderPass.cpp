@@ -659,7 +659,8 @@ CustomShaderPass::refreshMaterialTextureBindings(const RenderSceneSnapshot& rend
     if (material_slot >= slots.size() || ! slots[material_slot]) return result;
 
     const auto& textures = slots[material_slot]->textures;
-    if (textures.size() != m_desc.texture_bindings.size()) {
+    // Samplers past the material's textures read zeros (see kSceneNoTexture).
+    if (textures.size() > m_desc.texture_bindings.size()) {
         result.requires_graph_rebuild = true;
         return result;
     }
@@ -668,6 +669,11 @@ CustomShaderPass::refreshMaterialTextureBindings(const RenderSceneSnapshot& rend
         const auto& next     = textures[i];
         const auto& old      = m_desc.texture_bindings[i];
         auto        old_name = rstd::cppstd::as_string_view(old.name.as_str());
+        if (next.empty() != (old_name.empty() || old_name == kSceneNoTexture)) {
+            result.requires_graph_rebuild = true;
+            return result;
+        }
+        if (next.empty()) continue;
         if (! CanRefreshSceneMaterialTextureBinding(old_name, next, m_desc.output)) {
             result.requires_graph_rebuild = true;
             return result;
@@ -678,6 +684,7 @@ CustomShaderPass::refreshMaterialTextureBindings(const RenderSceneSnapshot& rend
         const auto& next     = textures[i];
         auto&       old      = m_desc.texture_bindings[i];
         auto        next_dep = ClassifySceneMaterialTexture(next);
+        if (next.empty()) continue;
         if (old.name == rstd::cppstd::as_str(next).unwrap() &&
             ! IsLocalSceneMaterialTextureDependency(next_dep))
             continue;
