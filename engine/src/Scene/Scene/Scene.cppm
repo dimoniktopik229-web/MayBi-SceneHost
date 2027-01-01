@@ -539,6 +539,10 @@ inline bool IsLocalSceneMaterialTextureDependency(SceneMaterialTextureDependency
            dep == SceneMaterialTextureDependency::Imported;
 }
 
+// What a shader reads through a sampler nobody gave a texture to: zeros, as Direct3D does. Leaving
+// the descriptor unwritten is undefined and can end the program inside the driver.
+inline constexpr std::string_view kSceneNoTexture { "maybi/no-texture" };
+
 inline bool CanRefreshSceneMaterialTextureBinding(std::string_view old_texture,
                                                   std::string_view new_texture,
                                                   std::string_view pass_output = {}) {

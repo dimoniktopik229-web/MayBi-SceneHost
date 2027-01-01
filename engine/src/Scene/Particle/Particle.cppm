@@ -403,7 +403,9 @@ public:
     }
 
     auto AcquireSlots(usize count, usize max_slots) -> rstd::vec::Vec<ParticleSlot> {
-        auto acquired = rstd::vec::Vec<ParticleSlot>::with_capacity(count);
+        // A scene may ask for billions at once; only as many as there are places can be given.
+        auto acquired =
+            rstd::vec::Vec<ParticleSlot>::with_capacity(rstd::cmp::min(count, rstd::cmp::max(max_slots, m_len)));
         if (count == usize()) return acquired;
 
         auto states = Values(m_slot_state_key);

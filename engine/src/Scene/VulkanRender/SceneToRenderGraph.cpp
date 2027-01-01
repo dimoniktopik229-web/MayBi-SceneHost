@@ -275,10 +275,31 @@ static void AddMaterialTextureReads(SceneMaterial& material, std::string_view pa
                                     bool                            reuses_previous_output,
                                     std::string_view                texture0_override = {}) {
     auto snapshots = HashMap<String, rg::TextureNodeRef>::make();
-    for (std::size_t index = 0; index < material.textures.size(); ++index) {
-        rstd_assert(index < material.texture_sources.len().to_primitive());
-        if (index >= material.texture_sources.len().to_primitive()) {
+    const auto* shader    = material.customShader.shader.get();
+    std::size_t slot_count = material.textures.size();
+    if (shader != nullptr) {
+        for (const auto& sampler : shader->sampler_bindings)
+            slot_count = std::max(slot_count, sampler.texture_slot + 1);
+    }
+    auto bind_nothing = [&](std::size_t index) {
+        if (shader == nullptr || shader->SamplerMember(index).empty() ||
+            extra.scene->Texture(as_str(kSceneNoTexture).unwrap()).is_none()) {
             pdesc.texture_bindings.emplace_back();
+            return;
+        }
+        auto input = builder.createTexture(MakeTextureDesc(extra, kSceneNoTexture));
+        builder.read(input);
+        auto state = builder.textureState(input);
+        pdesc.texture_bindings.emplace_back(vulkan::TextureBindingRequest {
+            .name    = String::make(as_str(kSceneNoTexture).unwrap()),
+            .use     = state.is_some() ? Some(state->use) : None(),
+            .request = BuildGraphTextureRequest(extra, kSceneNoTexture),
+        });
+    };
+    for (std::size_t index = 0; index < slot_count; ++index) {
+        if (index >= material.texture_sources.len().to_primitive()) {
+            rstd_assert(index >= material.textures.size());
+            bind_nothing(index);
             continue;
         }
         const auto&                source = material.texture_sources[usize(index)];
@@ -286,7 +307,7 @@ static void AddMaterialTextureReads(SceneMaterial& material, std::string_view pa
         std::string                binding_key;
         if (source.kind == SceneMaterialTextureSourceKind::Empty &&
             (index != 0 || texture0_override.empty())) {
-            pdesc.texture_bindings.emplace_back();
+            bind_nothing(index);
             continue;
         }
         if (source.kind == SceneMaterialTextureSourceKind::UnsupportedSpecial &&
@@ -294,7 +315,7 @@ static void AddMaterialTextureReads(SceneMaterial& material, std::string_view pa
             rstd_error("material '{}' references unsupported scene texture '{}'",
                        material.name,
                        source.key);
-            pdesc.texture_bindings.emplace_back();
+            bind_nothing(index);
             continue;
         }
         if (index == 0 && !texture0_override.empty()) {
@@ -312,7 +333,7 @@ static void AddMaterialTextureReads(SceneMaterial& material, std::string_view pa
                 rstd_error("material '{}' has unresolved linked layer {}",
                            material.name,
                            source.wallpaper_layer);
-                pdesc.texture_bindings.emplace_back();
+                bind_nothing(index);
                 continue;
             }
             binding_key = StdString(link->render_target_key);

@@ -476,6 +476,14 @@ auto SerializeLinearValue(mut_ref<u8[]> destination, const UniformSlot& slot,
     return Ok(empty {});
 }
 
+// A value of the wrong shape, say a setting left empty, is no reason to stop the whole scene: the
+// shader reads zeros there. Said once, or every frame would say it again.
+void ReportRefusedValue(const UniformSlot& slot, const UniformBufferUpdateError& error) {
+    if (slot.refused) return;
+    slot.refused = true;
+    rstd_error("{}", error.message.as_str());
+}
+
 } // namespace
 
 auto SerializeUniformValue(mut_ref<u8[]> destination, const UniformSlot& slot,
@@ -594,7 +602,7 @@ auto UniformBufferBinding::WriteSlot(usize slot_index, UniformValueView value) c
                                             value,
                                             m_matrix_convention,
                                             m_matrix_abi);
-    if (serialized.is_err()) return Err(rstd::move(serialized).unwrap_err_unchecked());
+    if (serialized.is_err()) ReportRefusedValue(m_layout.slots[slot_index], serialized.unwrap_err_unchecked());
     return Ok(true);
 }
 
@@ -727,7 +735,7 @@ auto SharedUniformBufferBinding::WriteSlot(usize slot_index, UniformValueView va
                                             value,
                                             m_matrix_convention,
                                             m_matrix_abi);
-    if (serialized.is_err()) return Err(rstd::move(serialized).unwrap_err_unchecked());
+    if (serialized.is_err()) ReportRefusedValue(m_layout.slots[slot_index], serialized.unwrap_err_unchecked());
     return Ok(true);
 }
 
