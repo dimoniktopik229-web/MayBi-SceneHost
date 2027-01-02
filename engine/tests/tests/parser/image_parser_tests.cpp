@@ -468,6 +468,53 @@ TEST(ImageParser, MipChainWithinGpuLevelsParses) {
     EXPECT_EQ(rstd::move(parsed).unwrap_unchecked()->slots[0].mipmaps.size(), 3u);
 }
 
+// 内嵌的动图按序列帧放：头里报出每帧，像素各占一张图。压过 LZ4 的也一样。
+TEST(ImageParser, EmbeddedMovingPictureBecomesFrames) {
+    // 16x8，两帧：全红 0.3 s；右半变蓝 0.7 s
+    constexpr std::string_view hex =
+        "47494638396110000800810000ff000000000000000000000021ff0b4e45545343415045322e30030100"
+        "000021f904001e0000002c00000000100008000008150001081c48b0a0c18308132a5cc8b0a1c3870803"
+        "020021f90401460002002c080000000800080081ff00000000ff000000000000080f0003081c48b0a0c1"
+        "8308132a4c1810003b";
+    std::string gif;
+    for (std::size_t i = 0; i < hex.size(); i += 2)
+        gif.push_back(static_cast<char>(std::stoi(std::string(hex.substr(i, 2)), nullptr, 16)));
+
+    TexFixtureDir dir("moving");
+    for (const bool packed : { false, true }) {
+        const auto body = packed ? Lz4Literals(gif) : gif;
+        TexBytes   tex;
+        tex.cstr("TEXV0005");
+        tex.cstr("TEXI0001");
+        for (std::uint32_t v : { 0u, 2u, 16u, 8u, 16u, 8u, 0u }) tex.u32(v);
+        tex.cstr("TEXB0003");
+        for (std::uint32_t v : { 1u, 25u, 1u, 16u, 8u, packed ? 1u : 0u, std::uint32_t(gif.size()),
+                                 std::uint32_t(body.size()) })
+            tex.u32(v);
+        tex.data += body;
+        dir.Write(packed ? "packed" : "plain", tex.data);
+    }
+    ASSERT_TRUE(dir.Mount());
+
+    owe::TexImageParser parser(&dir.vfs);
+    for (const auto name : { "plain"_str, "packed"_str }) {
+        auto parsed = parser.Parse(name);
+        auto header = parser.ParseHeader(name);
+        ASSERT_TRUE(parsed.is_ok());
+        ASSERT_TRUE(header.is_ok());
+        auto image = rstd::move(parsed).unwrap_unchecked();
+        ASSERT_EQ(image->slots.size(), 2u);
+        for (const auto& slot : image->slots) EXPECT_EQ(MipBytes(slot.mipmaps.at(0)).size(), 16u * 8 * 4);
+        EXPECT_EQ(MipBytes(image->slots[0].mipmaps[0]).substr(60, 4), std::string("\xff\0\0\xff", 4));
+        EXPECT_EQ(MipBytes(image->slots[1].mipmaps[0]).substr(60, 4), std::string("\0\0\xff\xff", 4));
+        for (auto* about : { &image->header, &*header }) {
+            EXPECT_TRUE(about->isSprite);
+            ASSERT_EQ(about->spriteAnim.numFrames(), usize(2));
+            EXPECT_NEAR(about->spriteAnim.GetCurFrame().frametime, 0.3f, 1e-5f);
+        }
+    }
+}
+
 // 贴图名只在挂载的包和资产目录里找，不按本机绝对路径读文件。
 TEST(ImageParser, AbsoluteTextureNamesStayInsideMounts) {
     TexFixtureDir dir("absolute");

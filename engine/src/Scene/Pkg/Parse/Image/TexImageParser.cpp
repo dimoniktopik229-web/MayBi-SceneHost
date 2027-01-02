@@ -17,6 +17,7 @@ import wescene.utils;
 import wescene.scene;
 import wescene.json;
 import wescene.pkg_asset_version;
+import owe.media;
 
 using namespace owe;
 using namespace rstd::prelude;
@@ -63,6 +64,8 @@ ImageType DetectEmbeddedImageType(const unsigned char* data, std::size_t size) {
     if (size >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff) return ImageType::JPEG;
     if (size >= 6 && (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0))
         return ImageType::GIF;
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0)
+        return ImageType::WEBP;
     if (size >= 2 && data[0] == 'B' && data[1] == 'M') return ImageType::BMP;
     if (size >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 0x2a && data[3] == 0x00) ||
                       (data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2a)))
@@ -75,6 +78,26 @@ ImageType DetectEmbeddedImageType(const unsigned char* data, std::size_t size) {
     if (size >= 4 && data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3)
         return ImageType::VIDEO;
     return ImageType::UNKNOWN;
+}
+
+bool IsPicture(ImageType type) { return type == ImageType::GIF || type == ImageType::WEBP; }
+
+std::span<const std::uint8_t> AsBytes(const char* data, std::int32_t size) {
+    return { reinterpret_cast<const std::uint8_t*>(data), static_cast<std::size_t>(size) };
+}
+
+// 动图当序列帧贴图放：每帧一张图，画面上只切换用哪张。
+void SetPictureFrames(ImageHeader& header, const media::PictureInfo& info) {
+    header.isSprite = true;
+    for (std::size_t i = 0; i < info.delays.size(); ++i) {
+        SpriteFrame frame;
+        frame.imageId   = static_cast<std::int32_t>(i);
+        frame.frametime = static_cast<float>(info.delays[i]);
+        frame.width     = static_cast<float>(header.mapWidth > 0 ? header.mapWidth : info.width);
+        frame.height    = static_cast<float>(header.mapHeight > 0 ? header.mapHeight : info.height);
+        frame.rate      = frame.height / frame.width;
+        header.spriteAnim.AppendFrame(frame);
+    }
 }
 
 TextureFormat ToTexFormate(int type) {
@@ -297,6 +320,23 @@ auto SelectVariants(const std::vector<TexVariantCondition>& conditions, const NJ
         rstd_info("TexImageParser: {} uses variant {} ({})", name, condition.id, condition.json);
     }
     return selected;
+}
+
+// 当前位置是 size 字节的内嵌图片（decompressed > 0 时压过 LZ4）；是动图就把各帧写进 header。读完不回退。
+void ReadPictureFrames(fs::BinaryReader& file, std::int32_t size, ImageHeader& header,
+                       std::int32_t decompressed = 0) {
+    if (size <= 0 || size > Remaining(file) || header.count != 1 || decompressed < 0 ||
+        decompressed > std::int64_t(size) * 255)
+        return;
+    auto body = std::make_unique<char[]>(static_cast<std::size_t>(size));
+    file.Read(body.get(), static_cast<std::size_t>(size));
+    if (decompressed > 0) {
+        body.reset(Lz4Decompress(body.get(), size, decompressed));
+        size = decompressed;
+    }
+    if (! body) return;
+    const auto info = media::ReadPictureInfo(AsBytes(body.get(), size));
+    if (info && info->delays.size() > 1) SetPictureFrames(header, *info);
 }
 
 struct TexBlockLayout {
@@ -576,6 +616,52 @@ auto TexImageParser::Parse(ref<str> name) const -> Result<Arc<Image>, ImageParse
                         .message = rstd::format("texture {} mixes raw and embedded mipmaps", name),
                     });
                 }
+                // WebP 与 GIF：动图的每一帧都要；GIF 解不出时仍由 stb_image 取第一帧。
+                const auto body = AsBytes(result, src_size);
+                if (IsPicture(DetectEmbeddedImageType(body.data(), body.size()))) {
+                    const auto info     = media::ReadPictureInfo(body);
+                    const bool animated = info && info->delays.size() > 1 && image_count == 1 &&
+                                          i_mipmap == 0 && ! img.header.isSprite;
+                    auto picture = info ? media::DecodePicture(body,
+                                                               *info,
+                                                               static_cast<std::uint32_t>(mipmap.width),
+                                                               static_cast<std::uint32_t>(mipmap.height),
+                                                               animated ? info->delays.size() : 1)
+                                        : std::nullopt;
+                    if (picture) {
+                        delete[] result;
+                        img.header.type   = embedded;
+                        img.header.format = TextureFormat::RGBA8;
+                        const auto take = [&](ImageData& target, std::unique_ptr<std::uint8_t[]> pixels) {
+                            target.width  = static_cast<std::int32_t>(picture->width);
+                            target.height = static_cast<std::int32_t>(picture->height);
+                            target.size   = isize(static_cast<std::ptrdiff_t>(picture->width) * picture->height * 4);
+                            target.data = ImageDataPtr(pixels.release(), [](uint8_t* data) { delete[] data; });
+                        };
+                        if (animated) {
+                            SetPictureFrames(img.header, *info);
+                            img.slots.clear();
+                            img.slots.resize(picture->frames.size());
+                            for (std::size_t i = 0; i < img.slots.size(); ++i) {
+                                img.slots[i].width  = static_cast<std::int32_t>(picture->width);
+                                img.slots[i].height = static_cast<std::int32_t>(picture->height);
+                                img.slots[i].mipmaps.resize(1);
+                                take(img.slots[i].mipmaps.front(), std::move(picture->frames[i]));
+                            }
+                            return Ok(rstd::move(img_ptr));
+                        }
+                        take(mipmap, std::move(picture->frames.front()));
+                        // 变体补丁只支持原始像素，内嵌图片一律跳过（同下）。
+                        if (std::vector<TexVariantPatch> patches;
+                            ! conditions.empty() && ! ReadVariantBlock(file, patches)) {
+                            return Err(ImageParseError {
+                                .kind    = ImageParseErrorKind::InvalidData,
+                                .message = rstd::format("texture {} has a truncated variant block", name),
+                            });
+                        }
+                        continue;
+                    }
+                }
                 int32_t w, h, n;
                 auto*   data =
                     stbi_load_from_memory((const unsigned char*)result, src_size, &w, &h, &n, 4);
@@ -834,29 +920,33 @@ auto TexImageParser::ParseHeader(ref<str> name) const -> Result<ImageHeader, Ima
         std::int32_t width  = file.ReadInt32();
         std::int32_t height = file.ReadInt32();
         SetHeaderPow2(header, width, height);
-        /* Sniff the body for a video container so the validator can
-         * report "video tex" without needing a full Parse(). Mirrors
-         * the peek in Parse() (line ~210). Cheap: 16 bytes + a
-         * SeekSet. */
-        if (ver.body_has_image_type() && header.type == ImageType::UNKNOWN) {
+        /* Sniff the body: a video container lets the validator report
+         * "video tex" without needing a full Parse(), and a moving
+         * picture has to announce its frames here, because materials
+         * are built from the header alone. Mirrors Parse(). */
+        if (ver.body_has_image_type() &&
+            (header.type == ImageType::UNKNOWN || IsPicture(header.type))) {
             bool    lz4               = false;
             int32_t decompressed_size = 0;
             if (ver.body_has_lz4_prelude()) {
                 lz4               = file.ReadInt32() == 1;
                 decompressed_size = file.ReadInt32();
             }
-            (void)decompressed_size;
             std::int32_t src_size = file.ReadInt32();
             if (! lz4 && src_size >= 16) {
                 std::ptrdiff_t body_off = file.Tell();
                 unsigned char  sniff[16] {};
                 file.Read(sniff, sizeof(sniff));
-                if (DetectEmbeddedImageType(sniff, sizeof(sniff)) == ImageType::VIDEO) {
+                const auto kind = DetectEmbeddedImageType(sniff, sizeof(sniff));
+                if (kind == ImageType::VIDEO && header.type == ImageType::UNKNOWN) {
                     header.type   = ImageType::VIDEO;
                     header.format = TextureFormat::RGBA8;
                 }
                 file.SeekSet(body_off);
+                if (IsPicture(kind)) ReadPictureFrames(file, src_size, header);
             }
+            // WE 也会把图片再压一遍 LZ4；解开才看得到里面是什么。
+            if (lz4 && IsPicture(header.type)) ReadPictureFrames(file, src_size, header, decompressed_size);
         }
     }
     return Ok(rstd::move(header));

@@ -477,11 +477,14 @@ auto BuildMaterial(fs::VFS& vfs, ShaderCache& shader_cache,
                         resolution[2] = ParticleSpriteGridExtent(resolution[0], f1.width);
                         resolution[3] = ParticleSpriteGridExtent(resolution[1], f1.height);
                     }
-                    materialShader.constValues[rstd::cppstd::to_string(G_RENDERVAR1)] =
-                        std::array { f1.xAxis[0],
-                                     f1.yAxis[1],
-                                     static_cast<float>(texh.spriteAnim.numFrames().to_primitive()),
-                                     f1.rate };
+                    // 每帧独占一张图（内嵌 GIF / WebP）时没有网格可切，粒子画整张图。
+                    const bool whole = f1.xAxis[0] >= 1.0f && f1.yAxis[1] >= 1.0f;
+                    materialShader.constValues[rstd::cppstd::to_string(G_RENDERVAR1)] = std::array {
+                        f1.xAxis[0],
+                        f1.yAxis[1],
+                        whole ? 1.0f : static_cast<float>(texh.spriteAnim.numFrames().to_primitive()),
+                        f1.rate
+                    };
                 }
             }
             material.texture_metadata.back() = SceneMaterialTextureMetadata {

@@ -53,9 +53,10 @@ enum class ImageType
     PFM     = 32,
     PICT    = 33,
     RAW     = 34,
+    WEBP    = 35,
     // Wallpaper Engine "scene format" wallpapers may inline an MP4/WebM
     // container as a .tex body. We extend ImageType past FreeImage's
-    // range (which stops at RAW=34) so the value can flow through the
+    // range (which stops at WEBP=35) so the value can flow through the
     // existing ImageHeader::type slot without colliding.
     VIDEO = 100,
 };

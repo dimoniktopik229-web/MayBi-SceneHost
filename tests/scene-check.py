@@ -901,6 +901,92 @@ def check_particles_too_many(bench: Bench) -> None:
     assert seen == (120, 72, 136, 56), f"the particles stand at {seen}"
 
 
+# The left half red, the right half blue: half clear in the still pictures, red at first in the moving ones,
+# which change after 0.3 s and start over after 0.7 s more.
+PICTURES = {
+    "webp": (35, (
+        "UklGRiYAAABXRUJQVlA4TBkAAAAvD8ABEA8Q+z//D/yPCmLBZP7SnSlE9D90AA==")),
+    "webp-photo": (35, (
+        "UklGRoAAAABXRUJQVlA4WAoAAAAQAAAAHwAADwAAQUxQSBQAAAABD/DA/4iIIBBI8pceYIGI/gf1AlZQOCBGAAAA"
+        "kAMAnQEqIAAQAADAEiWgAnTKEcDeAfgB+wH9A5ALsB+wAFMPAAD++iGX/3czR/sa3/9aGHUFTuH/h93MKSNGQrF6"
+        "xGfQAA==")),
+    "webp-moving": (35, (
+        "UklGRoQAAABXRUJQVlA4WAoAAAACAAAADwAABwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAA8AAAcAACwB"
+        "AAJWUDhMDwAAAC8PwAEABxD9j/4HIqL/AQBBTk1GKAAAAAQAAAAAAAcAAAcAALwCAABWUDhMDwAAAC8HwAEABxDR"
+        "//4HIqL/AQA=")),
+    "gif-moving": (25, (
+        "R0lGODlhEAAIAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAHgAAACwAAAAAEAAIAAAIFQAB"
+        "CBxIsKDBgwgTKlzIsKHDhwgDAgAh+QQBRgACACwIAAAACAAIAIH/AAAAAP8AAAAAAAAIDwADCBxIsKDBgwgTKkwY"
+        "EAA7")),
+}
+
+
+def picture_scene(bench: Bench, name: str, size: tuple[int, int] = (16, 8), kind: int | None = None) -> dict:
+    """The whole canvas shows a texture that holds a picture file as it was imported."""
+    declared, text = PICTURES[name]
+    body = base64.b64decode(text)
+    header = b"TEXV0005\0TEXI0001\0" + struct.pack("<7I", 0, 2, *size, *size, 0)
+    scene = new_scene(bench.root)
+    (bench.root / "materials/picture.tex").write_bytes(
+        header + b"TEXB0003\0" + struct.pack("<2i", 1, declared if kind is None else kind) +
+        struct.pack("<6I", 1, *size, 0, 0, len(body)) + body)
+    add_layer(bench.root, scene, "picture", (256, 128), "128 64 0", fragment=KEEP, texture="picture")
+    material = json.loads((bench.root / "materials/picture.json").read_text())
+    material["passes"][0]["blending"] = "translucent"
+    write_json(bench.root / "materials/picture.json", material)
+    return scene
+
+
+def near(got: tuple[int, int, int], expected: tuple[int, int, int]) -> bool:
+    return all(abs(a - b) <= 12 for a, b in zip(got, expected))
+
+
+def check_webp_picture(bench: Bench) -> None:
+    """Half clear blue lets half of the layer behind through."""
+    for name, size in (("webp", (16, 8)), ("webp-photo", (32, 16))):
+        frame = bench.start(picture_scene(bench, name, size)).play(5)
+        got = [pixel(frame, x, y) for x in (0.2, 0.8) for y in (0.2, 0.8)]
+        expected = [RED, RED, (128, 128, 0), (128, 128, 128)]
+        assert all(map(near, got, expected)), f"{name} looks wrong: {got}"
+        bench.host.close()
+
+
+def check_webp_without_kind(bench: Bench) -> None:
+    """The texture does not say what it holds."""
+    frame = bench.start(picture_scene(bench, "webp", kind=-1)).play(5)
+    assert near(pixel(frame, 0.2, 0.8), RED), f"the picture looks wrong: {pixel(frame, 0.2, 0.8)}"
+
+
+def expect_moving_picture(bench: Bench, name: str) -> None:
+    host = bench.start(picture_scene(bench, name))
+    seen = [pixel(host.play(FPS // 10), 0.8, 0.8) for _ in range(20)]
+    blue = [near(colour, BLUE) for colour in seen]
+    assert all(near(colour, RED) or near(colour, BLUE) for colour in seen), f"wrong colours: {seen}"
+    assert blue[:10] == blue[10:] and 6 <= sum(blue[:10]) <= 8 and not blue[0], f"the picture moves wrongly: {blue}"
+
+
+def check_gif_moves(bench: Bench) -> None:
+    expect_moving_picture(bench, "gif-moving")
+
+
+def check_webp_moves(bench: Bench) -> None:
+    expect_moving_picture(bench, "webp-moving")
+
+
+def check_particles_moving_picture(bench: Bench) -> None:
+    """A particle whose picture is a GIF shows the whole picture."""
+    scene = picture_scene(bench, "gif-moving")
+    scene["objects"].pop()
+    add_particles(bench.root, scene, {"instantaneous": 1}, texture="picture")
+    # Three numbers tell the shader how to cut a texture into pictures: width, height and how many.
+    (bench.root / "shaders/genericparticle.frag").write_text("""varying vec4 v_Color;
+uniform vec4 g_RenderVar1;
+void main() { gl_FragColor = vec4(abs(g_RenderVar1.xyz - vec3(1.0, 1.0, 1.0)), 1.0); }
+""", encoding="utf-8")
+    seen = black_box(bench.start(scene).play(5))
+    assert seen == (120, 72, 136, 56), f"the particle stands at {seen}"
+
+
 DIMMED = """uniform sampler2D g_Texture0; // {"hidden":true}
 uniform float u_Power; // {"material":"strength","default":1.0}
 varying vec2 v_TexCoord;
