@@ -9,6 +9,7 @@ target_sources(owe-media PRIVATE
   AudioDecoder.cpp
   Nv12ToRgba.cpp
   OfflineMixer.cpp
+  Picture.cpp
   VideoSource.cpp)
 target_link_libraries(owe-media PUBLIC owe-core)
 target_link_libraries(owe-media PUBLIC rstd.cppstd)

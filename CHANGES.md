@@ -4,6 +4,7 @@ GPL-2.0 asks for a note on every changed file, with a date. New entries go on to
 
 | Date | Files | Change |
 | --- | --- | --- |
+| 2027-01-02 | `engine/src/Media/CMakeLists.txt`, `engine/src/Media/Media.cppm`, `engine/src/Scene/Pkg/Parse/Image/TexImageParser.cpp`, `engine/src/Scene/Pkg/Parse/Scene/SceneMaterialBuilder.cpp`, `engine/src/Scene/types/types.cppm`, `engine/tests/CMakeLists.txt`, `engine/tests/tests/parser/image_parser_tests.cpp`, `engine/src/Media/Picture.cpp`, `engine/tests/tests/media/fixtures/parts.gif`, `engine/tests/tests/media/fixtures/parts.gif.rgba`, `engine/tests/tests/media/fixtures/parts.webp`, `engine/tests/tests/media/fixtures/parts.webp.rgba`, `engine/tests/tests/media/fixtures/photo.webp`, `engine/tests/tests/media/picture_tests.cpp` | WebP pictures, and GIF and WebP pictures that move, decoded with the FFmpeg the engine already carries (upstream cda9e3bc and 2f2924b1 do it with another library) |
 | 2027-01-01 | `engine/src/Scene/Script/Script.cpp`, `engine/tests/tests/script-runtime/script_runtime_tests.cpp` | A layer pressed by the mouse keeps it until the button comes up (upstream ef162172) |
 | 2027-01-01 | `engine/src/Scene/VulkanRender/VulkanRender.cpp` | Plain frames can be read back as BGRA8 |
 | 2027-01-01 | `engine/src/Scene/Script/Script.cpp` | Layers a script makes and destroys are given out again instead of piling up |

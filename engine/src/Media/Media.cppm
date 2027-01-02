@@ -178,6 +178,29 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
+// WebP 与 GIF 图片（stb_image 不认 WebP，GIF 只给第一帧）。用引擎已带的 libavcodec 解码，不添新库。
+struct PictureInfo {
+    std::uint32_t       width {};
+    std::uint32_t       height {};
+    std::vector<double> delays; // 每帧显示的秒数；静态图只有一项
+};
+
+struct Picture {
+    std::uint32_t                                width {};
+    std::uint32_t                                height {};
+    std::vector<std::unique_ptr<std::uint8_t[]>> frames; // RGBA8，紧密排列
+};
+
+// 动图各帧加起来的像素上限：RGBA8 占 256 MB 显存。
+inline constexpr std::uint64_t kPicturePixels = 64ull * 1024 * 1024;
+
+// 只读容器，不解像素。不是 WebP / GIF 或已损坏时返回 nullopt。
+auto ReadPictureInfo(std::span<const std::uint8_t> bytes) -> std::optional<PictureInfo>;
+// 解出 info 的前 max_frames 帧，缩放到 width×height；动图超过 kPicturePixels 时按比例再缩小。
+// 中途坏掉的帧沿用上一帧；第一帧就解不出时返回 nullopt。
+auto DecodePicture(std::span<const std::uint8_t> bytes, const PictureInfo& info, std::uint32_t width,
+                   std::uint32_t height, std::size_t max_frames) -> std::optional<Picture>;
+
 } // namespace owe::media
 
 // ---- 模块内部（不导出）----

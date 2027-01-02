@@ -97,6 +97,7 @@ add_executable(media-tests EXCLUDE_FROM_ALL)
 target_sources(media-tests PRIVATE
   tests/media/audio_decoder_tests.cpp
   tests/media/offline_mixer_tests.cpp
+  tests/media/picture_tests.cpp
   tests/media/video_source_tests.cpp
   tests/media/volume_ramp_tests.cpp)
 target_link_libraries(media-tests PRIVATE owe-media gtest_main)
