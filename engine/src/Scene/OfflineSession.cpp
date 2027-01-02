@@ -238,6 +238,8 @@ struct OfflineSession::Impl {
     // Identity snapshot owned by the compiled render graph.
     RenderSceneSnapshot            m_render_scene;
     Option<Box<rg::RenderGraph>>   m_rg;
+    std::vector<SceneDepthOrder>   m_depth_orders; // m_rg 里排过远近的半透明物体
+    double                         m_depth_sorted_at { -1.0 };
     // 渲染图读上一帧像素（帧反馈）：预热也得真画。只增不减。
     // ponytail: 反馈在预热中途才出现时，之前跳过的帧不补画
     bool                           m_reads_previous_frame { false };
@@ -425,7 +427,13 @@ bool OfflineSession::Impl::draw(const FrameClock& clock, const FrameProfile& pro
     // 的 CPU 数组，网格经上传块拷贝才进 GPU；视频只解码、转 NV12，写纹理留在下面的 pumpVideoTextures。
     // 两者都不读 finishPendingFrame 动过的东西，所以提前只改时间、不改内容。
     // 要重建渲染图的帧照旧先收尾再准备（重建会改相机填充）；WPE_SERIAL_FRAMES=1 时每帧都照旧。
-    const bool rebuild = m_scene->ConsumeRenderGraphDirty();
+    bool rebuild = m_scene->ConsumeRenderGraphDirty();
+    // 半透明物体互换了远近。重建要几毫秒，绕圈的相机会接连触发，所以一秒最多十次。
+    if (! rebuild && clock.next_elapsed - m_depth_sorted_at >= 0.1 &&
+        ! std::ranges::all_of(m_depth_orders, [&](const auto& order) { return order.holds(*m_scene); })) {
+        rebuild           = true;
+        m_depth_sorted_at = clock.next_elapsed;
+    }
     const bool early = !rebuild && !m_serial_frames;
     if (early) {
         m_scene->Runtime().BeforeRender();
@@ -516,8 +524,9 @@ void OfflineSession::Impl::rebuildRenderGraph(vulkan::RenderGraphResourceRetenti
     m_render->configureRenderTargets(*m_scene);
     m_render_scene = ExtractRenderSceneSnapshot(*m_scene);
     bool reads_previous_frame = false;
+    m_depth_orders.clear();
     m_rg = Some(sceneToRenderGraph(*m_scene, m_render_scene, &m_layers,
-        m_capture_target.has_value() ? &*m_capture_target : nullptr, &reads_previous_frame));
+        m_capture_target.has_value() ? &*m_capture_target : nullptr, &reads_previous_frame, &m_depth_orders));
     m_reads_previous_frame |= reads_previous_frame;
 
     if (m_config.graphviz) (*m_rg)->ToGraphviz("graph.dot"_str);

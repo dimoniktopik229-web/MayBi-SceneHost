@@ -211,6 +211,7 @@ void InitContext(SceneParseContext& context, fs::VFS& vfs, const wpscene::SceneM
     GenCardMesh(*scene.DefaultEffectMeshMut(), { 2.0f, 2.0f });
 
     scene.SetClearColor(array_cast<float>(sc.general.clearcolor));
+    scene.SetTransparentSorting(sc.general.transparentsorting);
     if (auto it = sc.general.user_bindings.find("clearcolor");
         it != sc.general.user_bindings.end()) {
         scene.SetClearColorUserKey(String::make(as_str(it->second).unwrap()));

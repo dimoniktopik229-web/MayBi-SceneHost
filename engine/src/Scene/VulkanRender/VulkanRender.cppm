@@ -213,10 +213,20 @@ struct RenderInitInfo {
     std::uint32_t msaa_samples { 1 };
 };
 
+// 一串按远近排好的半透明 3D 节点。相机或节点动了，次序不再对时要重建渲染图。
+struct SceneDepthOrder {
+    std::vector<SceneNodeId> nodes; // 远的在前
+
+    // 视空间的 z（越小越远），取到 1/1024：同一平面上的层算出来有微小误差，不能因此来回换次序。
+    static double depth(SceneNode& node, const Eigen::Matrix4d& view);
+    bool          holds(Scene& scene) const;
+};
+
 Box<rg::RenderGraph> sceneToRenderGraph(Scene&);
 Box<rg::RenderGraph> sceneToRenderGraph(Scene&, const RenderSceneSnapshot&, const RenderLayerSelection* = nullptr,
                                         const RenderCaptureTarget* = nullptr,
-                                        bool* reads_previous_frame = nullptr);
+                                        bool* reads_previous_frame = nullptr,
+                                        std::vector<SceneDepthOrder>* depth_orders = nullptr);
 
 namespace vulkan
 {

@@ -95,6 +95,15 @@ struct ExtraInfo {
     std::vector<EmptyDrawSnapshot> empty_draw_snapshots;
     // 帧间反馈之一：帧内首次写入 LOAD 叠在上一帧残留上。先读后写的纹理见 RenderGraph::frameBoundaries。
     bool                       reads_previous_frame { false };
+    // 透视场景里等着画的 3D 物体，见 FlushDepthDraws。
+    struct DepthDraw {
+        SceneNode* node;
+        bool       opaque;
+        double     depth { 0.0 };
+    };
+    std::vector<DepthDraw>        depth_draws;
+    bool                          opaque_first { false }; // general.transparentsorting
+    std::vector<SceneDepthOrder>* depth_orders { nullptr };
     // M2：每个输出 key 最近两次写入（版本号、use、变化集；change 为空 = 变化集 FULL）。
     struct M2Write {
         usize                                    version;
@@ -150,9 +159,12 @@ static std::string_view ResolveEffectTarget(const SceneNodeLayer&    layer,
     return layer.CompositeTarget();
 }
 
+static bool BlendsSceneColor(BlendMode mode) {
+    return mode == BlendMode::Translucent || mode == BlendMode::Additive;
+}
+
 static bool LoadsPreviousAttachment(BlendMode mode) {
-    return mode == BlendMode::Translucent || mode == BlendMode::Additive ||
-           mode == BlendMode::AlphaToCoverage;
+    return BlendsSceneColor(mode) || mode == BlendMode::AlphaToCoverage;
 }
 
 static void FillCopyTextureRequests(ExtraInfo& extra, vulkan::CopyPass::Desc& desc) {
@@ -382,6 +394,7 @@ static void AddMaterialTextureReads(SceneMaterial& material, std::string_view pa
     }
 }
 
+static void            FlushDepthDraws(ExtraInfo& extra);
 static SceneNodeLayer* ToGraphPass(SceneNode* node, std::string_view output, ExtraInfo& extra,
                                    bool                defer_effect = false,
                                    SceneRenderViewKind render_view  = SceneRenderViewKind::Primary,
@@ -406,6 +419,8 @@ static void LoadGraphEffects(SceneNodeLayer* effs, const SceneNode* owner_node, 
             while (cmdItor != cmdEnd && nodePos == cmdItor->afterpos.to_primitive()) {
                 auto source = ResolveEffectTarget(*effs, cmdItor->src);
                 auto target = ResolveEffectTarget(*effs, cmdItor->dst);
+                if (source == as_string_view(SpecTex_Default) || target == as_string_view(SpecTex_Default))
+                    FlushDepthDraws(extra);
                 switch (cmdItor->cmd) {
                 case SceneImageEffect::CmdType::Copy:
                     (void)AddCopyPass(extra,
@@ -492,6 +507,16 @@ static void LoadGraphEffects(SceneNodeLayer* effs, const SceneNode* owner_node, 
     }
 }
 
+// 已经画进屏幕的颜色被这份材质读走。
+static bool ReadsScreen(const SceneMaterial& material) {
+    for (usize i {}; i < material.texture_sources.len(); ++i) {
+        const auto& source = material.texture_sources[i];
+        if (source.kind == SceneMaterialTextureSourceKind::SceneSurface && source.key == SpecTex_Default)
+            return true;
+    }
+    return false;
+}
+
 static SceneNodeLayer* ToGraphPass(SceneNode* node, std::string_view output, ExtraInfo& extra,
                                    bool defer_effect, SceneRenderViewKind render_view,
                                    SceneImageEffectNode* effect_node,
@@ -557,6 +582,13 @@ static SceneNodeLayer* ToGraphPass(SceneNode* node, std::string_view output, Ext
         // shared RT that the main puppet pass samples via g_Texture8).
         std::string_view pass_output =
             submesh.output_override.empty() ? output : std::string_view(submesh.output_override);
+
+        // 先前推迟的半透明物体要赶在叠到屏幕上、或者读屏幕的绘制之前画。
+        if (! extra.depth_draws.empty() &&
+            (ReadsScreen(*material) ||
+             (pass_output == as_string_view(SpecTex_Default) &&
+              (! material->depth_test || ! material->depth_write || BlendsSceneColor(material->blenmode)))))
+            FlushDepthDraws(extra);
 
         rgraph.addPass<vulkan::CustomShaderPass>(
             rstd::cppstd::as_str(passName).unwrap(),
@@ -787,11 +819,106 @@ static void ConfigureNestedOutput(SceneNode* node, std::string_view output,
     }
 }
 
+// 这份材质读别的渲染目标，提前或推迟画都可能读到错的内容。阴影与倒影在整个场景之前画好，除外。
+static bool ReadsUnfinishedTarget(const SceneMaterial& material, const Scene& scene) {
+    return std::ranges::any_of(material.textures, [&](const std::string& texture) {
+        const auto dependency = ClassifySceneMaterialTexture(texture);
+        if (IsLocalSceneMaterialTextureDependency(dependency) ||
+            dependency == SceneMaterialTextureDependency::MipMappedFramebuffer) // 上一帧的画面
+            return false;
+        const auto name = as_str(texture).unwrap();
+        if (scene.PlanarReflectionEnabled() && name == WE_REFLECTION_PREFIX) return false;
+        for (const auto& shadow : scene.ShadowDefinitions())
+            if (shadow.target.as_str() == name) return false;
+        return true;
+    });
+}
+
+// 透视场景里只靠深度就能定先后的 3D 物体：true 不透明，false 半透明；其余（带效果、关了深度测试、
+// 混用两种材质等）返回空，照场景里写的次序画。
+static Option<bool> DepthDrawKind(SceneNode& node, Scene& scene) {
+    auto* mesh = node.Mesh();
+    if (mesh == nullptr || mesh->Submeshes().empty()) return None();
+    if (node.HasLayer()) {
+        auto& layer = *node.Layer();
+        if (layer.RequiresIntermediateTarget() || layer.PublishesOutput() ||
+            ! layer.PrefillNodes().empty())
+            return None();
+        layer.ConfigureSourceDraw(false);
+    }
+    if (! node.Camera().empty()) return None();
+    if (node.Perspective()) {
+        auto active = scene.ActiveCameraHandle();
+        auto global = scene.CameraHandle("global_perspective"_str);
+        if (active.is_none() || global.is_none() || (*active).as_ptr() != (*global).as_ptr())
+            return None();
+    }
+    Option<bool> opaque;
+    for (const auto& submesh : mesh->Submeshes()) {
+        if (! submesh.output_override.empty() || submesh.preserve_output) return None();
+        const auto slot = submesh.material_slot.to_primitive();
+        if (slot >= mesh->MaterialSlots().size() || ! mesh->MaterialSlots()[slot]) return None();
+        const auto& material = *mesh->MaterialSlots()[slot];
+        if (! material.depth_test || ReadsUnfinishedTarget(material, scene)) return None();
+        if (material.depth_write ? BlendsSceneColor(material.blenmode)
+                                 : ! LoadsPreviousAttachment(material.blenmode))
+            return None();
+        if (opaque.is_some() && *opaque != material.depth_write) return None();
+        opaque = Some(bool(material.depth_write));
+    }
+    return opaque;
+}
+
+double owe::SceneDepthOrder::depth(SceneNode& node, const Eigen::Matrix4d& view) {
+    node.UpdateTrans();
+    const double z = (view * node.ModelTrans() * node.GeometryTransform().col(3)).z();
+    return std::isfinite(z) ? std::round(z * 1024.0) / 1024.0 : 0.0;
+}
+
+bool owe::SceneDepthOrder::holds(Scene& scene) const {
+    const auto camera = scene.ActiveCameraHandle();
+    if (camera.is_none() || ! (*camera)->IsPerspective()) return false;
+    const auto view     = (*camera)->GetViewMatrix();
+    double     previous = -std::numeric_limits<double>::infinity();
+    for (const auto id : nodes) {
+        auto* node = scene.ResourceIndex().node(id);
+        if (node == nullptr) return false;
+        const auto next = depth(*node, view);
+        // 差一格算不上换了次序，见 depth。
+        if (previous > next + 1.5 / 1024.0) return false;
+        previous = std::max(previous, next);
+    }
+    return true;
+}
+
+// 画出推迟的 3D 物体：先画不透明的，半透明的从远到近叠上去。同样远的照场景里写的次序。
+static void FlushDepthDraws(ExtraInfo& extra) {
+    auto draws = std::exchange(extra.depth_draws, {});
+    if (draws.empty()) return;
+    const auto output  = as_string_view(SpecTex_Default);
+    const auto blended = std::ranges::stable_partition(draws, &ExtraInfo::DepthDraw::opaque);
+    for (auto& draw : std::ranges::subrange(draws.begin(), blended.begin())) ToGraphPass(draw.node, output, extra);
+
+    const auto camera = extra.scene->ActiveCameraHandle();
+    if (blended.size() > 1 && camera.is_some()) {
+        const auto view = (*camera)->GetViewMatrix();
+        for (auto& draw : blended) draw.depth = SceneDepthOrder::depth(*draw.node, view);
+        std::ranges::stable_sort(blended, {}, &ExtraInfo::DepthDraw::depth);
+        if (extra.depth_orders != nullptr) {
+            SceneDepthOrder order;
+            for (auto& draw : blended) order.nodes.push_back(draw.node->Identity());
+            extra.depth_orders->push_back(std::move(order));
+        }
+    }
+    for (auto& draw : blended) ToGraphPass(draw.node, output, extra);
+}
+
+// opaque_only：只画能提前的不透明物体（general.transparentsorting 的第一遍）。
 static void EmitSceneNode(SceneNode* node, std::string_view inherited_output,
                           std::string_view inherited_camera, ExtraInfo& extra,
                           const Set<const SceneNode*>& emit_skip_subtrees,
                           const BTreeSet<i32>&         linked_ids, i32 force_visible_owner,
-                          std::int32_t inherited_owner = -1) {
+                          bool opaque_only, std::int32_t inherited_owner = -1) {
     if (node == nullptr || emit_skip_subtrees.count(node) != 0) return;
 
     auto&      scene       = *extra.scene;
@@ -834,6 +961,8 @@ static void EmitSceneNode(SceneNode* node, std::string_view inherited_output,
     auto group_camera =
         wallpaper.is_some() ? scene.RenderGroupCamera(*wallpaper) : None<ref<str>>();
     if (emit && group_camera) {
+        if (opaque_only) return;
+        if (! extra.opaque_first) FlushDepthDraws(extra);
         ConfigureNestedOutput(node, node_output, inherited_camera);
         auto* effect_layer = ToGraphPass(node, node_output, extra, true);
         if (effect_layer == nullptr) {
@@ -848,7 +977,7 @@ static void EmitSceneNode(SceneNode* node, std::string_view inherited_output,
                           rstd::cppstd::as_string_view(*group_camera),
                           extra,
                           emit_skip_subtrees,
-                          linked_ids, force_visible_owner, capture_owner);
+                          linked_ids, force_visible_owner, false, capture_owner);
         }
         if (effect_layer != nullptr && effect_layer->HasRenderEffects()) {
             LoadGraphEffects(effect_layer, node, extra);
@@ -857,8 +986,25 @@ static void EmitSceneNode(SceneNode* node, std::string_view inherited_output,
     }
 
     if (emit) {
-        ConfigureNestedOutput(node, node_output, inherited_camera);
-        ToGraphPass(node, node_output, extra);
+        const auto camera = scene.ActiveCamera();
+        const auto kind   = node->Mesh() != nullptr && ! linked && ! forced && inherited_camera.empty() &&
+                                  node_output == as_string_view(SpecTex_Default) && camera.is_some() &&
+                                  (**camera).IsPerspective()
+                                ? DepthDrawKind(*node, scene)
+                                : None<bool>();
+        const bool opaque = kind.is_some() && *kind;
+        if (opaque_only) {
+            if (opaque) ToGraphPass(node, node_output, extra);
+        } else if (kind.is_some()) {
+            if (! (opaque && extra.opaque_first)) extra.depth_draws.push_back({ node, opaque });
+        } else if (node->Mesh() != nullptr) {
+            // 排序的场景里只有叠到屏幕上的才打断半透明物体，由 ToGraphPass 判断。
+            if (! extra.opaque_first) FlushDepthDraws(extra);
+            ConfigureNestedOutput(node, node_output, inherited_camera);
+            ToGraphPass(node, node_output, extra);
+        } else {
+            ConfigureNestedOutput(node, node_output, inherited_camera);
+        }
     }
     for (auto& child : node->GetChildren()) {
         EmitSceneNode(child.as_ptr(),
@@ -866,7 +1012,7 @@ static void EmitSceneNode(SceneNode* node, std::string_view inherited_output,
                       inherited_camera,
                       extra,
                       emit_skip_subtrees,
-                      linked_ids, force_visible_owner, capture_owner);
+                      linked_ids, force_visible_owner, opaque_only, capture_owner);
     }
 }
 
@@ -969,7 +1115,8 @@ Box<rg::RenderGraph> owe::sceneToRenderGraph(Scene&                     scene,
                                              const RenderSceneSnapshot& render_scene,
                                              const RenderLayerSelection* selection,
                                              const RenderCaptureTarget* capture_target,
-                                             bool*                      reads_previous_frame) {
+                                             bool*                      reads_previous_frame,
+                                             std::vector<SceneDepthOrder>* depth_orders) {
     auto      rgraph = Box<rg::RenderGraph>::make();
     ExtraInfo extra { .rgraph = rgraph.get(), .scene = &scene, .render_scene = &render_scene,
                       .selection = selection, .capture_target = capture_target };
@@ -994,12 +1141,19 @@ Box<rg::RenderGraph> owe::sceneToRenderGraph(Scene&                     scene,
         EmitPlanarReflectionNode(scene.RootMut().as_raw_ptr(), extra, emit_skip_subtrees);
     }
 
-    EmitSceneNode(scene.RootMut().as_raw_ptr(),
-                  as_string_view(SpecTex_Default),
-                  {},
-                  extra,
-                  emit_skip_subtrees,
-                  linked_ids, force_visible_owner);
+    extra.depth_orders = depth_orders;
+    const auto camera  = scene.ActiveCamera();
+    extra.opaque_first = scene.TransparentSorting() && camera.is_some() && (**camera).IsPerspective();
+    for (const bool opaque_only : { true, false }) {
+        if (opaque_only && ! extra.opaque_first) continue;
+        EmitSceneNode(scene.RootMut().as_raw_ptr(),
+                      as_string_view(SpecTex_Default),
+                      {},
+                      extra,
+                      emit_skip_subtrees,
+                      linked_ids, force_visible_owner, opaque_only);
+    }
+    FlushDepthDraws(extra);
 
     // Emit global post-process passes after the main scene-graph traversal.
     // Each step is either a CustomShaderPass (built on the synthetic node's

@@ -1873,7 +1873,12 @@ auto Scene::CameraHandle(ref<str> name) const -> Option<Arc<SceneCamera>> {
 }
 
 bool Scene::SetActiveCamera(ref<str> name) {
-    if (! m_cameras.contains_key(name)) return false;
+    auto next = Camera(name);
+    if (next.is_none()) return false;
+    // 只有透视相机才按远近排 3D 物体。
+    const auto current = ActiveCamera();
+    if (current.is_none() || (**current).IsPerspective() != (**next).IsPerspective())
+        m_render_graph_dirty = true;
     m_active_camera = Some(String::make(name));
     return true;
 }

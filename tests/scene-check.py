@@ -1135,6 +1135,69 @@ void main() {
     assert abs(seen[2] - 128) < 6 and seen[:2] == (0, 0), f"red under half clear black looks like {seen}"
 
 
+def space(bench: Bench, *sheets: tuple[str, str, float, str], **general: object) -> dict:
+    """Square sheets seen in perspective, straight from the front and all over the middle of the picture. A sheet has
+    a name, a colour, how near it is and how it mixes: "solid" hides what is behind it, "glass" lets half through."""
+    scene = new_scene(bench.root)
+    scene["objects"].clear()
+    scene["camera"] = {"center": "0 0 0", "eye": "0 0 10", "up": "0 1 0"}
+    scene["general"].update(orthogonalprojection=None, fov=50, nearz=0.1, farz=100, clearcolor="0 0 0", **general)
+    for name, colour, near_by, kind in sheets:
+        add_layer(bench.root, scene, name, (8, 8), f"0 0 {near_by}",
+                  f"void main() {{ gl_FragColor = vec4({colour}, {1.0 if kind == 'solid' else 0.5}); }}\n")
+        material = json.loads((bench.root / f"materials/{name}.json").read_text())
+        material["passes"][0].update(depthtest="enabled", depthwrite="enabled" if kind == "solid" else "disabled",
+                                     blending="normal" if kind == "solid" else "translucent")
+        write_json(bench.root / f"materials/{name}.json", material)
+    return scene
+
+
+def expect_middle(frame: bytes, expected: tuple[int, int, int], what: str) -> None:
+    assert near(pixel(frame, 0.5, 0.5), expected), f"{what} looks like {pixel(frame, 0.5, 0.5)}, not {expected}"
+
+
+def check_space_glass_over_glass(bench: Bench) -> None:
+    """Of two half clear sheets the near one lies on top, whichever the scene names first."""
+    for names in (("near", "far"), ("far", "near")):
+        sheets = {"near": ("near", "1.0, 0.0, 0.0", 2, "glass"), "far": ("far", "0.0, 1.0, 0.0", -2, "glass")}
+        host = bench.start(space(bench, *(sheets[name] for name in names)))
+        expect_middle(host.play(5), (0, 64, 128), "red in front of green")
+        host.close()
+
+
+def check_space_glass_over_solid(bench: Bench) -> None:
+    """A solid sheet behind a half clear one shows through, also when the scene names it last."""
+    scene = space(bench, ("near", "1.0, 0.0, 0.0", 2, "glass"), ("far", "0.0, 1.0, 0.0", -2, "solid"))
+    expect_middle(bench.start(scene).play(5), (0, 128, 128), "red in front of solid green")
+
+
+def check_space_glass_changes_places(bench: Bench) -> None:
+    """Two half clear sheets pass each other, back and forth."""
+    scene = space(bench, ("still", "1.0, 0.0, 0.0", 0, "glass"), ("moving", "0.0, 1.0, 0.0", 0, "glass"))
+    scene["objects"][1]["origin"] = {"value": "0 0 2", "script": "'use strict'; export function update(value) { "
+                                     "value.z = engine.runtime % 1 < 0.5 ? 2 : -2; return value; }"}
+    host = bench.start(scene)
+    seen = [pixel(host.play(3), 0.5, 0.5) for _ in range(20)]
+    front, behind = (0, 128, 64), (0, 64, 128)
+    assert all(near(colour, front) or near(colour, behind) for colour in seen), f"wrong colours: {seen}"
+    assert 8 <= sum(near(colour, front) for colour in seen) <= 12, f"the sheets do not change places: {seen}"
+
+
+def check_space_sorted(bench: Bench) -> None:
+    """With transparent sorting a layer that reads the picture so far finds every solid sheet in it."""
+    scene = space(bench, ("near", "1.0, 0.0, 0.0", 2, "glass"), ("mirror", "0.0, 0.0, 0.0", 1, "glass"),
+                  ("far", "0.0, 1.0, 0.0", -2, "solid"), transparentsorting=True)
+    (bench.root / "shaders/mirror.frag").write_text("""uniform sampler2D g_Texture0; // {"hidden":true}
+void main() { gl_FragColor = vec4(0.0, 0.0, texSample2D(g_Texture0, vec2(0.5, 0.5)).g, 1.0); }
+""", encoding="utf-8")
+    material = json.loads((bench.root / "materials/mirror.json").read_text())
+    material["passes"][0]["textures"] = ["_rt_FullFrameBuffer"]
+    write_json(bench.root / "materials/mirror.json", material)
+    frame = bench.start(scene).play(5)
+    got = pixel(frame, 0.5, 0.5)
+    assert got[0] > 100 and got[1] < 12, f"the layer that reads the picture sees no green: {got}"
+
+
 # Colours of the squares of a puppet: in the shader, then as they come out (BGR).
 WHITE_AND_BLACK, WHITE, BLACK = ["1.0", "0.0"], (255, 255, 255), (0, 0, 0)
 

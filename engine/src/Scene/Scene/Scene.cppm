@@ -730,18 +730,21 @@ public:
         if (blenmode == value) return false;
         blenmode = value;
         SetPipelineDirty();
+        if (depth_test) SetGraphDirty(); // 3D 物体的先后按混合方式分
         return true;
     }
     bool SetDepthTest(bool value) {
         if (depth_test == value) return false;
         depth_test = value;
         SetPipelineDirty();
+        SetGraphDirty();
         return true;
     }
     bool SetDepthWrite(bool value) {
         if (depth_write == value) return false;
         depth_write = value;
         SetPipelineDirty();
+        SetGraphDirty();
         return true;
     }
     bool SetDepthCompare(CompareOp value) {
@@ -2827,6 +2830,9 @@ public:
     auto CameraHandle(ref<str> name) const -> Option<Arc<SceneCamera>>;
     auto CameraNames() const -> slice<String> { return m_camera_names.as_slice(); }
     bool SetActiveCamera(ref<str> name);
+    // general.transparentsorting：透视场景先画完所有不透明的 3D 物体，再画半透明的。
+    void SetTransparentSorting(bool value) { m_transparent_sorting = value; }
+    bool TransparentSorting() const { return m_transparent_sorting; }
     auto ActiveCamera() const -> Option<ref<SceneCamera>>;
     auto ActiveCameraHandle() const -> Option<Arc<SceneCamera>>;
     auto ActiveCameraTransforms() const -> Option<SceneCameraTransforms>;
@@ -3136,6 +3142,7 @@ private:
     HashMap<i32, SceneNodeId>                    m_wallpaper_node_ids;
     SceneResourceIndex                           m_resource_index;
     bool                                         m_render_graph_dirty { false };
+    bool                                         m_transparent_sorting { false };
     bool                                         m_planar_reflection_enabled { false };
     float                                        m_hdr_scale { 0.0f };
     bool                                         m_hdr_range_probe { false };
